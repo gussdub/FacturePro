@@ -8,6 +8,7 @@ import MfaSettings from '../components/MfaSettings';
 import ApiKeysSettings from '../components/ApiKeysSettings';
 import WebhooksSettings from '../components/WebhooksSettings';
 import AuditLog from '../components/AuditLog';
+import FiscalYearEndField from '../components/FiscalYearEndField';
 import { useAuth } from '../context/AuthContext';
 import { PERMISSIONS_EDITABLE, PERMISSION_GROUPS, roleLabel } from '../constants/permissions';
 
@@ -488,6 +489,7 @@ const SettingsPage = () => {
               <option value="NT">Territoires du Nord-Ouest</option>
             </select>
           </div>
+          <FiscalYearEndField settings={settings} setSettings={setSettings} inputStyle={inputStyle} />
           {/* Bureau — le régime fiscal dépend du LIEU, pas d'une case par dépense.
               Pas masqué derrière entity_type : le lieu du bureau est une information valide
               pour toute entité ; seul le rapport T2125 (ci-dessous) reste réservé aux

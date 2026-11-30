@@ -6205,6 +6205,27 @@ def _trial_balance_rows(organization_id: str, as_of: str = None) -> dict:
     }
 
 
+def _fy_end_date(year: int, fy_end_month: int, fy_end_day: int) -> "date":
+    """Date de fin d'exercice dans l'année civile `year`, jour BORNÉ au dernier jour
+    du mois (fin au 29 fév. → 28 fév. hors année bissextile ; 31 nov. → 30 nov.).
+    Avant : un jour invalide retombait sur le 28, ce qui aurait décalé une fin
+    d'exercice saisie « 31 novembre » au 28 novembre."""
+    import calendar as _cal
+    from datetime import date as _date
+    last = _cal.monthrange(year, fy_end_month)[1]
+    return _date(year, fy_end_month, max(1, min(int(fy_end_day), last)))
+
+
+def _fiscal_year_bounds(end_year: int, fy_end_month: int, fy_end_day: int):
+    """(début, fin) de l'exercice qui SE TERMINE pendant l'année civile `end_year`.
+    Convention : un exercice est désigné par l'année de sa fin (exercice 2026 =
+    1er déc. 2025 → 30 nov. 2026 pour une fin au 30 novembre)."""
+    from datetime import timedelta as _td
+    fy_end = _fy_end_date(end_year, fy_end_month, fy_end_day)
+    fy_start = _fy_end_date(end_year - 1, fy_end_month, fy_end_day) + _td(days=1)
+    return fy_start, fy_end
+
+
 def _current_fiscal_year(as_of: "date", fy_end_month: int, fy_end_day: int):
     """Retourne (fy_start, fy_end) encadrant as_of (§7.2). Sans dépendance externe.
 
@@ -6212,28 +6233,51 @@ def _current_fiscal_year(as_of: "date", fy_end_month: int, fy_end_day: int):
     le bilan : on n'agrège revenus/dépenses que sur [fy_start, as_of]. fy_end est
     la fin d'exercice (mois/jour configurés dans company_settings) qui suit ou
     coïncide avec as_of ; fy_start est le lendemain de la fin d'exercice
-    précédente. Les jours invalides (ex. 31 fév.) retombent sur le 28."""
-    from datetime import date as _date, timedelta as _td
-    y = as_of.year
-    try:
-        fy_end_this = _date(y, fy_end_month, fy_end_day)
-    except ValueError:
-        # ex. 31 fév. → dernier jour valide du mois ; fallback 28
-        fy_end_this = _date(y, fy_end_month, 28)
-    if as_of <= fy_end_this:
-        fy_end = fy_end_this
-    else:
-        try:
-            fy_end = _date(y + 1, fy_end_month, fy_end_day)
-        except ValueError:
-            fy_end = _date(y + 1, fy_end_month, 28)
-    # début d'exercice = lendemain de la fin de l'exercice précédent
-    try:
-        prev_end = _date(fy_end.year - 1, fy_end_month, fy_end_day)
-    except ValueError:
-        prev_end = _date(fy_end.year - 1, fy_end_month, 28)
-    fy_start = prev_end + _td(days=1)
-    return fy_start, fy_end
+    précédente. Un jour inexistant est borné au dernier jour du mois."""
+    end_year = as_of.year
+    if as_of > _fy_end_date(end_year, fy_end_month, fy_end_day):
+        end_year += 1
+    return _fiscal_year_bounds(end_year, fy_end_month, fy_end_day)
+
+
+def _add_months_clamped(d: "date", months: int) -> "date":
+    """d + `months` mois, jour borné au dernier jour du mois cible."""
+    import calendar as _cal
+    from datetime import date as _date
+    idx = d.year * 12 + (d.month - 1) + months
+    y, m0 = divmod(idx, 12)
+    return _date(y, m0 + 1, min(d.day, _cal.monthrange(y, m0 + 1)[1]))
+
+
+_FR_MONTHS_ABBR = ["janv.", "févr.", "mars", "avr.", "mai", "juin",
+                   "juil.", "août", "sept.", "oct.", "nov.", "déc."]
+
+
+def _fiscal_quarters(fy_start: "date", fy_end: "date"):
+    """Les 4 trimestres d'un exercice : tranches de 3 mois depuis fy_start ; le
+    dernier se termine exactement à fy_end (aucun jour perdu ni chevauché)."""
+    from datetime import timedelta as _td
+    starts = [_add_months_clamped(fy_start, 3 * k) for k in range(4)]
+    out = []
+    for k in range(4):
+        q_end = (starts[k + 1] - _td(days=1)) if k < 3 else fy_end
+        label = (f"T{k + 1} ({_FR_MONTHS_ABBR[starts[k].month - 1]} – "
+                 f"{_FR_MONTHS_ABBR[q_end.month - 1]})")
+        out.append({"value": f"Q{k + 1}", "label": label,
+                    "start": starts[k].isoformat(), "end": q_end.isoformat()})
+    return out
+
+
+def _fiscal_settings(settings) -> tuple:
+    """(mois, jour) de fin d'exercice depuis company_settings, repli sûr sur le
+    31 décembre si absent ou corrompu."""
+    s = settings or {}
+    m, d = s.get("fiscal_year_end_month", 12), s.get("fiscal_year_end_day", 31)
+    if not isinstance(m, int) or isinstance(m, bool) or not (1 <= m <= 12):
+        m = 12
+    if not isinstance(d, int) or isinstance(d, bool) or not (1 <= d <= 31):
+        d = 31
+    return m, d
 
 
 @app.get("/api/ledger/accounts")
@@ -6569,9 +6613,14 @@ def get_opening_balance(
     }, {"_id": 0})
     settings = db.company_settings.find_one(
         {"organization_id": current_user.organization_id}, {"_id": 0}) or {}
+    # Date proposée par défaut : début de l'exercice courant (fin d'exercice
+    # configurée dans Paramètres → Entreprise), au lieu d'un 1er janvier fixe.
+    fy_start, _ = _current_fiscal_year(
+        date.fromisoformat(_today_local_isodate()), *_fiscal_settings(settings))
     return {
         "exists": entry is not None,
         "opening_date": settings.get("ledger_start_date"),
+        "suggested_opening_date": fy_start.isoformat(),
         "entry": entry,
     }
 
@@ -6900,8 +6949,7 @@ def balance_sheet(
     as_of_date = _date.fromisoformat(as_of)
 
     settings = db.company_settings.find_one({"organization_id": org_id}, {"_id": 0}) or {}
-    fy_end_month = settings.get("fiscal_year_end_month", 12)
-    fy_end_day = settings.get("fiscal_year_end_day", 31)
+    fy_end_month, fy_end_day = _fiscal_settings(settings)
     fy_start, fy_end = _current_fiscal_year(as_of_date, fy_end_month, fy_end_day)
     fy_start_iso = fy_start.isoformat()
 
@@ -7490,9 +7538,7 @@ def _income_statement_params(org_id: str, start: str, end: str) -> tuple:
     end = _validate_iso_date_param(end, "au") or _today_local_isodate()
     if not start:
         settings = db.company_settings.find_one({"organization_id": org_id}, {"_id": 0}) or {}
-        fy_start, _ = _current_fiscal_year(_date.fromisoformat(end),
-                                           settings.get("fiscal_year_end_month", 12),
-                                           settings.get("fiscal_year_end_day", 31))
+        fy_start, _ = _current_fiscal_year(_date.fromisoformat(end), *_fiscal_settings(settings))
         start = fy_start.isoformat()
     _validate_date_range(start, end)
     return start, end
@@ -8006,9 +8052,7 @@ def _resolve_backfill_period(org_id: str, start: Optional[str],
     settings = db.company_settings.find_one(
         {"organization_id": org_id}, {"_id": 0}) or {}
     fy_start, fy_end = _current_fiscal_year(
-        _date.today(),
-        settings.get("fiscal_year_end_month", 12),
-        settings.get("fiscal_year_end_day", 31))
+        _date.today(), *_fiscal_settings(settings))
     start_date = _parse_iso_date(start) if start else fy_start
     end_date = _parse_iso_date(end) if end else fy_end
     if start_date is None or end_date is None:
@@ -12249,14 +12293,22 @@ def _build_gifi_report(scope, year, basis):
     """
     if basis not in T2125_VALID_BASES:
         raise HTTPException(422, "basis must be 'accrual' or 'cash'")
+    if not (1900 <= year <= 9998):
+        raise HTTPException(422, "Année hors plage")
 
-    period = {"start": f"{year}-01-01", "end": f"{year}-12-31"}
+    # Une société déclare (T2 / CO-17) sur son EXERCICE, pas sur l'année civile :
+    # `year` désigne l'exercice qui se termine cette année-là (fin d'exercice dans
+    # company_settings). Fin au 31 déc. (défaut) → identique à l'année civile.
+    settings = db.company_settings.find_one(scope, {"_id": 0}) or {}
+    fy_start, fy_end = _fiscal_year_bounds(year, *_fiscal_settings(settings))
+    period = {"start": fy_start.isoformat(), "end": fy_end.isoformat()}
 
     pnl = _aggregate_pnl(scope, period["start"], period["end"], basis=basis)
     flat_expenses = _flatten_pnl_expenses(pnl.get("expense_groups", []))
     lines = _gifi_group_by_code(flat_expenses)
     total = round(sum(ln["amount"] for ln in lines), 2)
-    return {"year": year, "basis": basis, "lines": lines, "total": total}
+    return {"year": year, "basis": basis, "period": period,
+            "lines": lines, "total": total}
 
 
 # ─── Facturation planifiée des soumissions ───
@@ -14266,6 +14318,19 @@ def update_settings(
         if not isinstance(d, int) or isinstance(d, bool) or not (1 <= d <= 31):
             raise HTTPException(400, "fiscal_year_end_day doit être entre 1 et 31")
         settings_data["fiscal_year_end_day"] = d
+    # Le couple mois/jour doit exister : un jour trop grand est BORNÉ au dernier jour
+    # du mois (31 nov. → 30 nov. ; 29 fév. conservé, borné au 28 hors bissextile par
+    # _fy_end_date). On borne au lieu de refuser : la page Paramètres sauvegarde tout
+    # le document à chaque modification, et un couple ancien invalide (accepté avant
+    # cette validation) bloquerait sinon TOUTE sauvegarde des paramètres.
+    if "fiscal_year_end_month" in settings_data or "fiscal_year_end_day" in settings_data:
+        import calendar as _cal
+        stored_m, stored_d = _fiscal_settings(db.company_settings.find_one(
+            _org_scope(current_user), {"_id": 0, "fiscal_year_end_month": 1, "fiscal_year_end_day": 1}))
+        m = settings_data.get("fiscal_year_end_month", stored_m)
+        d = settings_data.get("fiscal_year_end_day", stored_d)
+        settings_data["fiscal_year_end_month"] = m
+        settings_data["fiscal_year_end_day"] = min(d, _cal.monthrange(2024, m)[1])  # 2024 bissextile
     # Feature #7.15 — rappel de paiement : nb de jours AVANT la date convenue (entier 0–60).
     if "payment_reminder_lead_days" in settings_data:
         try:
@@ -16089,6 +16154,45 @@ def get_pnl_report_pdf(
                               headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+# ─── Exercice financier : périodes pour les sélecteurs de rapports ───
+
+
+@app.get("/api/reports/fiscal-periods")
+def get_fiscal_periods(
+    count: int = 4,
+    current_user: CurrentUser = Depends(require_permission("reports:read")),
+):
+    """Exercice courant + précédents, chacun avec ses 4 trimestres d'exercice.
+
+    Source UNIQUE des bornes d'exercice côté interface (rapports P&L, TPS/TVQ,
+    GIFI) : le frontend ne recalcule jamais de dates d'exercice lui-même. Lisible
+    avec `reports:read` seulement (un lecteur des rapports n'a pas forcément
+    `settings:read`)."""
+    from datetime import date as _date
+    count = max(1, min(int(count), 10))
+    settings = db.company_settings.find_one(_org_scope(current_user), {"_id": 0}) or {}
+    m, d = _fiscal_settings(settings)
+    today = _date.fromisoformat(_today_local_isodate())
+    _, cur_end = _current_fiscal_year(today, m, d)
+    years = []
+    for k in range(count):
+        end_year = cur_end.year - k
+        fy_start, fy_end = _fiscal_year_bounds(end_year, m, d)
+        years.append({
+            "year": end_year,
+            "label": f"Exercice {end_year} ({fy_start.isoformat()} au {fy_end.isoformat()})",
+            "start": fy_start.isoformat(),
+            "end": fy_end.isoformat(),
+            "quarters": _fiscal_quarters(fy_start, fy_end),
+        })
+    return {
+        "fiscal_year_end_month": m,
+        "fiscal_year_end_day": d,
+        "is_calendar_year": (m, d) == (12, 31),
+        "years": years,
+    }
+
+
 # ─── GIFI report endpoint (feature #7.6) ───
 
 
@@ -16135,7 +16239,9 @@ def _render_gifi_pdf(report):
                             leftMargin=40, rightMargin=40)
     styles = getSampleStyleSheet()
     story = [
-        Paragraph(f"Sommaire GIFI — {report['year']}", styles["Title"]),
+        Paragraph(f"Sommaire GIFI — exercice {report['year']}", styles["Title"]),
+        Paragraph(f"Exercice du {report['period']['start']} au {report['period']['end']}"
+                  if report.get("period") else "", styles["Normal"]),
         Paragraph(f"Base : {report['basis']}", styles["Normal"]),
         Spacer(1, 12),
     ]

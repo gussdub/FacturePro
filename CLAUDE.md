@@ -108,6 +108,15 @@ Depuis la migration du 2026-06-16, Emergent n'est plus utilisé. Le repo et le d
 
 ## Features livrées
 
+- **2026-11-30 — Exercice financier configurable (demande de la comptable : 1er déc. → 30 nov.)**
+  - Le réglage `fiscal_year_end_month/day` existait (grand livre, bilan, état des résultats GL) mais **sans écran** : nouveau champ **Paramètres → Entreprise → « Fin d'exercice financier »** (jour + mois, `FiscalYearEndField`).
+  - Helpers serveur : `_fy_end_date` (jour **borné au dernier jour du mois** — avant, un jour invalide retombait sur le 28), `_fiscal_year_bounds(end_year)`, `_fiscal_quarters`, `_fiscal_settings` (repli 31 déc.). Un exercice est désigné par l'**année de sa fin** (exercice 2026 = 2025-12-01 → 2026-11-30).
+  - `GET /api/reports/fiscal-periods?count=` (`reports:read`) = **source unique** des bornes d'exercice côté interface ; le frontend ne calcule jamais de dates d'exercice.
+  - Rapports P&L et TPS/TVQ : `ReportPeriodPicker` avec « Trimestre d'exercice » / « Exercice » (masqués si fin au 31 déc.) + modes civils conservés. **GIFI calculé sur l'exercice** (`period` dans la réponse et le PDF ; fin au 31 déc. = identique à avant) ; téléchargements GIFI désormais authentifiés (ils renvoyaient 401). Grand livre : date d'ouverture suggérée = début d'exercice (`suggested_opening_date`).
+  - Validation : un jour trop grand est **borné**, jamais refusé (la page Paramètres sauvegarde tout le document : un couple ancien invalide bloquerait sinon toute sauvegarde).
+  - **Hors périmètre, volontairement** : T2125 (année civile imposée au particulier), carnet de route (taux ARC par année civile), tableau de bord (cumul sans filtre d'année). Les écritures de clôture déjà passées ne sont pas déplacées.
+  - Tests : `test_fiscal_year.py` (29), `fiscalYear.test.js` (9), `ReportPeriodPicker.render.test.js` (3).
+
 - **2026-11-05 — Facturation planifiée des soumissions (demande de Guillaume)**
   - Champ optionnel **« Facturer automatiquement le »** (`auto_invoice_date`, AAAA-MM-JJ, heure du Québec) dans le formulaire de soumission ; badge sur la carte (« Facturation auto le … », puis envoyée / échec). Visible seulement avec `invoices:write`.
   - Ce jour-là : conversion via `_create_invoice_from_quote` (logique UNIQUE partagée avec le bouton « Facture ») puis envoi via `_send_invoice_core` (partagé avec le bouton « Email »). Échéance = date + `default_due_days` (30).

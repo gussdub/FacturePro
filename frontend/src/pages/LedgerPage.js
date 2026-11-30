@@ -724,7 +724,8 @@ export function AutopostTab() {
 
 function OpeningTab() {
   const [accounts, setAccounts] = useState([]);
-  const [openingDate, setOpeningDate] = useState('2026-01-01');
+  // Rempli au chargement : date du bilan existant, sinon début de l'exercice courant.
+  const [openingDate, setOpeningDate] = useState('');
   const [balances, setBalances] = useState({}); // account_id -> {debit, credit}
   const [existing, setExisting] = useState(null);
   const [error, setError] = useState(null);
@@ -734,7 +735,11 @@ function OpeningTab() {
     axios.get(`${BACKEND_URL}/api/ledger/accounts?active=true`)
       .then(r => setAccounts(r.data)).catch(() => {});
     axios.get(`${BACKEND_URL}/api/ledger/opening-balance`)
-      .then(r => setExisting(r.data)).catch(() => {});
+      .then(r => {
+        setExisting(r.data);
+        const d = r.data?.opening_date || r.data?.suggested_opening_date;
+        if (d) setOpeningDate(prev => prev || d);
+      }).catch(() => {});
   };
   useEffect(() => { load(); }, []);
 
@@ -807,7 +812,7 @@ function OpeningTab() {
       </div>
       {error && <div style={{ color: '#991b1b', fontSize: 13, marginTop: 8 }}>{error}</div>}
       {ok && <div style={{ color: '#059669', fontSize: 13, marginTop: 8 }}>Bilan d'ouverture enregistré.</div>}
-      <button onClick={submit} disabled={!balanced} style={{ marginTop: 12,
+      <button onClick={submit} disabled={!balanced || !openingDate} style={{ marginTop: 12,
         background: '#00A08C', color: '#fff', border: 'none', padding: '10px 20px',
         borderRadius: 6, cursor: balanced ? 'pointer' : 'not-allowed', fontWeight: 600,
         opacity: balanced ? 1 : 0.5 }}>Enregistrer le bilan d'ouverture</button>
