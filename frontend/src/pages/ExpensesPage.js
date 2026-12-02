@@ -75,6 +75,10 @@ const ExpensesPage = () => {
   const [scanError, setScanError] = useState(null);
   const [receiptScan, setReceiptScan] = useState(null); // { fileId, extraction, blobUrl } | null
   const [batchScan, setBatchScan] = useState(null); // { rows: [...] } | null
+  // Lot courant, lu par les actions de la modale de doublons : elles s'exécutent après d'autres
+  // rendus (taux historique appliqué entre-temps) et ne doivent pas créer d'après une copie périmée.
+  const batchScanRef = useRef(null);
+  batchScanRef.current = batchScan;
   const [batchCreating, setBatchCreating] = useState(false);
   const [needsConsent, setNeedsConsent] = useState(false);
   const [consentAt, setConsentAt] = useState(null);
@@ -816,8 +820,11 @@ const ExpensesPage = () => {
     const toCreate = batchScan.rows.filter(r => r.status === 'done' && r.selected);
     if (toCreate.length === 0) return;
     setBatchCreating(true);
-    const results = await checkExpenseDuplicates(
-      toCreate.map(r => toDuplicateCandidate(r.id, batchRowPayload(r))));
+    // « Reçu scanné » est un libellé de repli, pas un fournisseur : ne pas le comparer comme nom.
+    const results = await checkExpenseDuplicates(toCreate.map(r => {
+      const p = batchRowPayload(r);
+      return toDuplicateCandidate(r.id, p.description === 'Reçu scanné' ? { ...p, description: '' } : p);
+    }));
     const flagged = toCreate.filter(r => results[r.id] && results[r.id].length > 0);
     if (flagged.length === 0) {
       await doCreateBatch(null);
@@ -853,6 +860,7 @@ const ExpensesPage = () => {
   // skipIds : lignes signalées en double que l'utilisateur a choisi de ne pas créer
   // (traitées comme désélectionnées : leur fichier est supprimé comme les autres non retenues).
   const doCreateBatch = async (skipIds) => {
+    const batchScan = batchScanRef.current;
     if (!batchScan) return;
     const isSkipped = (r) => skipIds && skipIds.has(r.id);
     const toCreate = batchScan.rows.filter(r => r.status === 'done' && r.selected && !isSkipped(r));

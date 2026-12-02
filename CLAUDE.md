@@ -108,6 +108,12 @@ Depuis la migration du 2026-06-16, Emergent n'est plus utilisé. Le repo et le d
 
 ## Features livrées
 
+- **2026-12-02 — Avertissement de dépense en double (demande de Guillaume)**
+  - `POST /api/expenses/check-duplicates` (`expenses:write` ; sans `expenses:read` → réponse vide, jamais de détail révélé) : signale **sans bloquer** `same_receipt` (même fichier, ou même contenu sha256 via `db.files.content_hash`) et `same_amount_date` (même montant ± 0,005 + devise + jour + nom recoupé par `_name_match`), y compris **entre reçus d'un même lot**. ≤ 50 éléments.
+  - `content_hash` posé par `/api/upload` et `/api/expenses/scan-receipt` (octets BRUTS, ≠ `_compute_file_hash` qui normalise les fins de ligne des CSV) ; backfill `migrate_receipt_content_hash_v1` + calcul à la volée pour un fichier ancien. Lookup du fichier **scopé à l'org** (`receipt_url` est saisi par le client).
+  - **Pas de garde dans `POST /api/expenses`** (choix assumé) : lot, carnet de route, transaction bancaire et import CSV créent sans dialogue. L'avertissement vit dans l'interface : formulaire (création ; modification seulement si montant/devise/date/justificatif change) et lot de reçus (« Créer sans les doublons »). Erreur de vérification → on enregistre quand même.
+  - Tests : `test_expense_duplicates.py` (29, mongomock — aucun MongoDB requis), `DuplicateExpenseWarningModal.render.test.js` (5).
+
 - **2026-11-30 — Exercice financier configurable (demande de la comptable : 1er déc. → 30 nov.)**
   - Le réglage `fiscal_year_end_month/day` existait (grand livre, bilan, état des résultats GL) mais **sans écran** : nouveau champ **Paramètres → Entreprise → « Fin d'exercice financier »** (jour + mois, `FiscalYearEndField`).
   - Helpers serveur : `_fy_end_date` (jour **borné au dernier jour du mois** — avant, un jour invalide retombait sur le 28), `_fiscal_year_bounds(end_year)`, `_fiscal_quarters`, `_fiscal_settings` (repli 31 déc.). Un exercice est désigné par l'**année de sa fin** (exercice 2026 = 2025-12-01 → 2026-11-30).

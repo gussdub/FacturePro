@@ -12775,16 +12775,17 @@ def _org_file_hash(file_id, org_id, legacy_user_id):
     indispensable, sinon on comparerait au fichier d'une autre entreprise."""
     if not file_id:
         return None
-    f = db.files.find_one(
-        {"id": file_id, "is_deleted": {"$ne": True},
-         "$or": [{"organization_id": org_id},
-                 {"user_id": legacy_user_id, "organization_id": {"$exists": False}}]},
-        {"_id": 0, "content_hash": 1, "data": 1})
-    if not f:
+    scope = {"id": file_id, "is_deleted": {"$ne": True},
+             "$or": [{"organization_id": org_id},
+                     {"user_id": legacy_user_id, "organization_id": {"$exists": False}}]}
+    # Empreinte seule d'abord : ne jamais rapatrier le binaire (jusqu'à 10 Mo) s'il est inutile.
+    f = db.files.find_one(scope, {"_id": 0, "content_hash": 1})
+    if f is None:   # ≠ `not f` : sans empreinte, la projection renvoie {} (falsy)
         return None
     if f.get("content_hash"):
         return f["content_hash"]
-    if f.get("data") is None:
+    f = db.files.find_one(scope, {"_id": 0, "data": 1})
+    if not f or f.get("data") is None:
         return None
     h = _receipt_content_hash(f["data"])
     db.files.update_one({"id": file_id}, {"$set": {"content_hash": h}})
@@ -12799,7 +12800,9 @@ def migrate_receipt_content_hash_v1():
     for f in db.files.find(
             # Pas de filtre sur `purpose` : d'anciens reçus ont pu être mal étiquetés « logo »
             # (corrigé plus loin au démarrage). Empreinter un logo est inoffensif.
-            {"content_hash": {"$exists": False}, "data": {"$exists": True}},
+            # `$ne: None` : un fichier à data nul ne recevrait jamais d'empreinte et serait
+            # re-balayé à chaque démarrage.
+            {"content_hash": {"$exists": False}, "data": {"$exists": True, "$ne": None}},
             {"_id": 0, "id": 1}):
         doc = db.files.find_one({"id": f["id"]}, {"_id": 0, "data": 1})
         if doc and doc.get("data") is not None:
@@ -12900,6 +12903,11 @@ def check_expense_duplicates(body: dict, current_user: CurrentUser = Depends(req
     Compare à la base de l'org ET entre les éléments du même appel (même reçu glissé deux
     fois dans un lot). Lecture seule, rien n'est bloqué."""
     items = body.get("items") if isinstance(body, dict) else None
+    # La réponse décrit des dépenses existantes (description, montant, date) : un rôle qui peut
+    # créer sans pouvoir consulter (matrice éditable) n'en reçoit aucune. Pas de 403 : la
+    # vérification reste un avertissement, elle ne doit jamais bloquer l'enregistrement.
+    if "expenses:read" not in (current_user.permissions or []):
+        return {"results": {}}
     if not isinstance(items, list):
         raise HTTPException(400, "items doit être une liste")
     if len(items) > _DUP_CHECK_MAX_ITEMS:

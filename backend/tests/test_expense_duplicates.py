@@ -190,6 +190,13 @@ class TestLot:
             _check([{"key": str(i)} for i in range(srv._DUP_CHECK_MAX_ITEMS + 1)])
         assert e.value.status_code == 400
 
+    def test_sans_droit_de_lecture_rien_n_est_revele(self, mock_db):
+        fid = _file(mock_db)
+        _expense(mock_db, receipt_file_id=fid)
+        writer = srv.CurrentUser(id="u2", email="membre@exemple.test", organization_id=ORG,
+                                 role="employee", permissions=["expenses:write"])
+        assert _check([{"key": "a", "receipt_file_id": fid}], user=writer) == {}
+
     def test_items_non_liste_refuse(self):
         with pytest.raises(srv.HTTPException):
             srv.check_expense_duplicates({"items": "x"}, current_user=_user())
@@ -199,6 +206,7 @@ class TestEnregistrementEmpreinte:
     def test_migration_idempotente(self, mock_db):
         fid = _file(mock_db, data=b"OLD", hashed=False)
         _file(mock_db, data=None)  # ancien stockage, pas de contenu
+        mock_db.files.insert_one({"id": "nul", "organization_id": ORG, "data": None})  # data nul
         assert srv.migrate_receipt_content_hash_v1() == 1
         assert srv.migrate_receipt_content_hash_v1() == 0
         assert mock_db.files.find_one({"id": fid})["content_hash"] == \

@@ -79,7 +79,8 @@ export default function DuplicateExpenseWarningModal({
 
 const overlay = { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)',
                   display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  zIndex: 1100, padding: 16 };
+                  // Au-dessus de l'écran de revue du lot de reçus (zIndex 1250).
+                  zIndex: 1350, padding: 16 };
 const modal = { background: '#fff', borderRadius: 12, padding: 24, width: '100%', maxWidth: 500,
                 boxShadow: '0 20px 40px rgba(0,0,0,0.2)' };
 const box = { background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: 8, padding: '10px 12px' };
