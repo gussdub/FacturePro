@@ -3,44 +3,16 @@ import axios from 'axios';
 import { BACKEND_URL } from '../config';
 import T2125ReportSection from '../components/T2125ReportSection';
 import GifiReportSection from '../components/GifiReportSection';
-
-const QUARTERS = [
-  { value: 'Q1', label: 'T1 (jan-mar)', start: '01-01', end: '03-31' },
-  { value: 'Q2', label: 'T2 (avr-jun)', start: '04-01', end: '06-30' },
-  { value: 'Q3', label: 'T3 (jul-sep)', start: '07-01', end: '09-30' },
-  { value: 'Q4', label: 'T4 (oct-déc)', start: '10-01', end: '12-31' },
-];
-
-const currentYear = new Date().getFullYear();
-const YEARS = [currentYear, currentYear - 1, currentYear - 2, currentYear - 3];
-
-const MONTHS = [
-  { value: '01', label: 'Janvier' }, { value: '02', label: 'Février' },
-  { value: '03', label: 'Mars' },    { value: '04', label: 'Avril' },
-  { value: '05', label: 'Mai' },     { value: '06', label: 'Juin' },
-  { value: '07', label: 'Juillet' }, { value: '08', label: 'Août' },
-  { value: '09', label: 'Septembre' },{ value: '10', label: 'Octobre' },
-  { value: '11', label: 'Novembre' },{ value: '12', label: 'Décembre' },
-];
+import ReportPeriodPicker from '../components/ReportPeriodPicker';
 
 const fmt = v => (v || 0).toLocaleString('fr-CA', { style: 'currency', currency: 'CAD' });
 
 function SalesTaxReportSection() {
-  const [periodMode, setPeriodMode] = useState('quarter');
-  const [year, setYear] = useState(String(currentYear));
-  const [quarter, setQuarter] = useState('Q1');
-  const [customStart, setCustomStart] = useState('');
-  const [customEnd, setCustomEnd] = useState('');
+  const [period, setPeriod] = useState({ start: '', end: '' });
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(false);
 
-  const getDates = () => {
-    if (periodMode === 'quarter') {
-      const q = QUARTERS.find(x => x.value === quarter);
-      return { start: `${year}-${q.start}`, end: `${year}-${q.end}` };
-    }
-    return { start: customStart, end: customEnd };
-  };
+  const getDates = () => period;
 
   const generate = async () => {
     const { start, end } = getDates();
@@ -78,37 +50,7 @@ function SalesTaxReportSection() {
     <div style={{ background: 'white', padding: 20, borderRadius: 8, boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
       <h3 style={{ marginTop: 0 }}>Rapport TPS / TVQ trimestriel</h3>
 
-      <div style={{ marginBottom: 12 }}>
-        <label style={{ marginRight: 16 }}>
-          <input type="radio" checked={periodMode === 'quarter'}
-            onChange={() => setPeriodMode('quarter')} /> Trimestre
-        </label>
-        <label>
-          <input type="radio" checked={periodMode === 'custom'}
-            onChange={() => setPeriodMode('custom')} /> Période personnalisée
-        </label>
-      </div>
-
-      {periodMode === 'quarter' && (
-        <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
-          <select value={year} onChange={e => setYear(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }}>
-            {YEARS.map(y => <option key={y} value={y}>{y}</option>)}
-          </select>
-          <select value={quarter} onChange={e => setQuarter(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }}>
-            {QUARTERS.map(q => <option key={q.value} value={q.value}>{q.label}</option>)}
-          </select>
-        </div>
-      )}
-      {periodMode === 'custom' && (
-        <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
-          <input type="date" value={customStart} onChange={e => setCustomStart(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }} />
-          <input type="date" value={customEnd} onChange={e => setCustomEnd(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }} />
-        </div>
-      )}
+      <ReportPeriodPicker modes={['fiscal_quarter', 'quarter', 'fiscal_year', 'custom']} onChange={setPeriod} />
 
       <button onClick={generate} disabled={loading}
         style={{ padding: '10px 18px', background: '#00A08C', color: 'white', border: 0, borderRadius: 6, cursor: 'pointer' }}>
@@ -188,12 +130,7 @@ function SalesTaxReportSection() {
 }
 
 function PnlReportSection() {
-  const [periodMode, setPeriodMode] = useState('quarter');
-  const [year, setYear] = useState(String(new Date().getFullYear()));
-  const [quarter, setQuarter] = useState('Q1');
-  const [month, setMonth] = useState('01');
-  const [customStart, setCustomStart] = useState('');
-  const [customEnd, setCustomEnd] = useState('');
+  const [period, setPeriod] = useState({ start: '', end: '' });
   const [basis, setBasis] = useState('accrual');
   const [compare, setCompare] = useState('none');
   const [report, setReport] = useState(null);
@@ -201,20 +138,7 @@ function PnlReportSection() {
   const [openCat, setOpenCat] = useState(null);
   const [drill, setDrill] = useState({ loading: false, expenses: [] });
 
-  const getDates = () => {
-    if (periodMode === 'quarter') {
-      const q = QUARTERS.find(x => x.value === quarter);
-      return { start: `${year}-${q.start}`, end: `${year}-${q.end}` };
-    }
-    if (periodMode === 'month') {
-      const lastDay = new Date(parseInt(year), parseInt(month), 0).getDate();
-      return { start: `${year}-${month}-01`, end: `${year}-${month}-${String(lastDay).padStart(2, '0')}` };
-    }
-    if (periodMode === 'year') {
-      return { start: `${year}-01-01`, end: `${year}-12-31` };
-    }
-    return { start: customStart, end: customEnd };
-  };
+  const getDates = () => period;
 
   const generate = async () => {
     const { start, end } = getDates();
@@ -269,49 +193,7 @@ function PnlReportSection() {
     <div style={{ background: 'white', padding: 20, borderRadius: 8, boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
       <h3 style={{ marginTop: 0 }}>État des résultats (P&L)</h3>
 
-      <div style={{ marginBottom: 12 }}>
-        <label style={{ marginRight: 12 }}>
-          <input type="radio" checked={periodMode === 'month'} onChange={() => setPeriodMode('month')} /> Mois
-        </label>
-        <label style={{ marginRight: 12 }}>
-          <input type="radio" checked={periodMode === 'quarter'} onChange={() => setPeriodMode('quarter')} /> Trimestre
-        </label>
-        <label style={{ marginRight: 12 }}>
-          <input type="radio" checked={periodMode === 'year'} onChange={() => setPeriodMode('year')} /> Année
-        </label>
-        <label>
-          <input type="radio" checked={periodMode === 'custom'} onChange={() => setPeriodMode('custom')} /> Personnalisée
-        </label>
-      </div>
-
-      <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
-        {(periodMode === 'quarter' || periodMode === 'year' || periodMode === 'month') && (
-          <select value={year} onChange={e => setYear(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }}>
-            {YEARS.map(y => <option key={y} value={y}>{y}</option>)}
-          </select>
-        )}
-        {periodMode === 'quarter' && (
-          <select value={quarter} onChange={e => setQuarter(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }}>
-            {QUARTERS.map(q => <option key={q.value} value={q.value}>{q.label}</option>)}
-          </select>
-        )}
-        {periodMode === 'month' && (
-          <select value={month} onChange={e => setMonth(e.target.value)}
-            style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }}>
-            {MONTHS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        )}
-        {periodMode === 'custom' && (
-          <>
-            <input type="date" value={customStart} onChange={e => setCustomStart(e.target.value)}
-              style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }} />
-            <input type="date" value={customEnd} onChange={e => setCustomEnd(e.target.value)}
-              style={{ padding: 8, borderRadius: 6, border: '1px solid #d1d5db' }} />
-          </>
-        )}
-      </div>
+      <ReportPeriodPicker modes={['month', 'fiscal_quarter', 'quarter', 'fiscal_year', 'year', 'custom']} onChange={setPeriod} />
 
       <div style={{ marginBottom: 12 }}>
         <span style={{ fontSize: 13, fontWeight: 500, marginRight: 12 }}>Base :</span>
