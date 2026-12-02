@@ -11689,6 +11689,7 @@ async def scan_receipt(
         "original_filename": file.filename or "receipt.jpg",
         "size_bytes": len(raw),
         "purpose": "receipt",
+        "content_hash": _receipt_content_hash(raw),
         "is_deleted": False,
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
@@ -12732,6 +12733,214 @@ def _parse_manual_cad(raw):
     if not math.isfinite(v) or v <= 0:
         raise HTTPException(400, "Le montant CAD manuel doit être un nombre positif")
     return round(v, 2)
+
+
+# ─── Détection de dépenses en double (avertissement, jamais bloquant) ───
+# Deux signaux, du plus fort au plus faible :
+#   1. « same_receipt »     : le justificatif est le MÊME fichier (empreinte sha256 du contenu
+#                             brut, `db.files.content_hash`) qu'une dépense existante — peu importe
+#                             le montant saisi. Attrape le reçu re-téléversé ou re-scanné.
+#   2. « same_amount_date » : même montant + même devise + même date + nom recoupé (vendor ou
+#                             description, via `_name_match`). Attrape la double saisie manuelle.
+# Le serveur ne REFUSE jamais une création : c'est l'interface qui demande « continuer ? ».
+# Pas de garde dans POST /api/expenses : les flux légitimes (lot de reçus, carnet de route,
+# transaction bancaire, import CSV) créent sans dialogue, un 409 les casserait.
+_DUP_CHECK_MAX_ITEMS = 50
+_DUP_MATCHES_PER_ITEM = 5
+
+
+def _receipt_content_hash(data):
+    """sha256 hex des octets BRUTS du justificatif. Volontairement distinct de
+    `_compute_file_hash` (qui normalise les fins de ligne pour les CSV bancaires) : sur un
+    binaire (JPEG/PDF), cette normalisation produirait des collisions entre fichiers distincts."""
+    return hashlib.sha256(bytes(data)).hexdigest()
+
+
+def _expense_receipt_file_id(exp):
+    """Id du fichier justificatif d'une dépense : `receipt_file_id` (scan OCR) sinon le dernier
+    segment de `receipt_url` (téléversement manuel, `/api/files/{id}`)."""
+    fid = (exp.get("receipt_file_id") or "").strip() if isinstance(exp.get("receipt_file_id"), str) else ""
+    if fid:
+        return fid
+    url = exp.get("receipt_url") or ""
+    if isinstance(url, str) and "/api/files/" in url:
+        return url.rsplit("/", 1)[-1].strip() or None
+    return None
+
+
+def _org_file_hash(file_id, org_id, legacy_user_id):
+    """Empreinte d'un fichier de l'org (calculée et mémorisée à la volée si absente — fichiers
+    antérieurs à cette fonction). None si le fichier n'appartient pas à l'org, est supprimé, ou
+    n'a pas de contenu inline. `receipt_url` est saisi par le client : le scope org est
+    indispensable, sinon on comparerait au fichier d'une autre entreprise."""
+    if not file_id:
+        return None
+    f = db.files.find_one(
+        {"id": file_id, "is_deleted": {"$ne": True},
+         "$or": [{"organization_id": org_id},
+                 {"user_id": legacy_user_id, "organization_id": {"$exists": False}}]},
+        {"_id": 0, "content_hash": 1, "data": 1})
+    if not f:
+        return None
+    if f.get("content_hash"):
+        return f["content_hash"]
+    if f.get("data") is None:
+        return None
+    h = _receipt_content_hash(f["data"])
+    db.files.update_one({"id": file_id}, {"$set": {"content_hash": h}})
+    return h
+
+
+def migrate_receipt_content_hash_v1():
+    """Pose `content_hash` sur les justificatifs déjà stockés (idempotent : ne vise que ceux qui
+    n'en ont pas). Un document à la fois — jamais tout le binaire en mémoire (Render 512 Mo).
+    Les fichiers sans contenu inline (ancien stockage Emergent, HTTP 410) sont ignorés."""
+    n = 0
+    for f in db.files.find(
+            # Pas de filtre sur `purpose` : d'anciens reçus ont pu être mal étiquetés « logo »
+            # (corrigé plus loin au démarrage). Empreinter un logo est inoffensif.
+            {"content_hash": {"$exists": False}, "data": {"$exists": True}},
+            {"_id": 0, "id": 1}):
+        doc = db.files.find_one({"id": f["id"]}, {"_id": 0, "data": 1})
+        if doc and doc.get("data") is not None:
+            db.files.update_one({"id": f["id"], "content_hash": {"$exists": False}},
+                                {"$set": {"content_hash": _receipt_content_hash(doc["data"])}})
+            n += 1
+    if n:
+        print(f"Migration receipt_content_hash_v1: {n} justificatif(s) empreinté(s)")
+    return n
+
+
+def _dup_num(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _dup_day(v):
+    s = str(v or "").strip()[:10]
+    return s if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s) else None
+
+
+def _dup_names_match(a, b):
+    """Recoupement de nom entre deux dépenses (vendor OU description de chaque côté)."""
+    names_a = [n for n in ((a.get("vendor") or ""), (a.get("description") or "")) if str(n).strip()]
+    names_b = [n for n in ((b.get("vendor") or ""), (b.get("description") or "")) if str(n).strip()]
+    return any(_name_match(str(x), str(y).strip().lower()) for x in names_a for y in names_b)
+
+
+def _dup_summary(exp, reason):
+    return {
+        "id": exp.get("id"),
+        "description": exp.get("description") or exp.get("vendor") or "",
+        "amount": exp.get("amount"),
+        "currency": exp.get("currency") or "CAD",
+        "expense_date": _dup_day(exp.get("expense_date")) or exp.get("expense_date"),
+        "reason": reason,
+    }
+
+
+def _find_expense_duplicates(cand, scope_filter, org_id, legacy_user_id, file_hash=None):
+    """Dépenses EXISTANTES qui ressemblent à `cand` (liste de résumés, signal le plus fort
+    d'abord, au plus _DUP_MATCHES_PER_ITEM). `cand['exclude_id']` = la dépense en cours
+    d'édition (ne pas se signaler soi-même)."""
+    exclude_id = cand.get("exclude_id")
+    found = {}
+
+    # 1. Même justificatif (même fichier ou même contenu).
+    fid = _expense_receipt_file_id(cand)
+    if fid:
+        same_files = {fid}
+        if file_hash:
+            for f in db.files.find(
+                    {"content_hash": file_hash, "is_deleted": {"$ne": True},
+                     "$or": [{"organization_id": org_id},
+                             {"user_id": legacy_user_id, "organization_id": {"$exists": False}}]},
+                    {"_id": 0, "id": 1}).limit(200):
+                same_files.add(f["id"])
+        ids = list(same_files)
+        for e in db.expenses.find(
+                {**scope_filter,
+                 "$and": [{"$or": [{"receipt_file_id": {"$in": ids}},
+                                   {"receipt_url": {"$in": [f"/api/files/{i}" for i in ids]}}]}]},
+                {"_id": 0}).limit(_DUP_MATCHES_PER_ITEM + 1):
+            if e.get("id") != exclude_id and e.get("id") not in found:
+                found[e["id"]] = _dup_summary(e, "same_receipt")
+
+    # 2. Même montant + devise + date, nom recoupé.
+    amount = _dup_num(cand.get("amount"))
+    day = _dup_day(cand.get("expense_date"))
+    currency = (cand.get("currency") or "CAD").strip().upper()
+    if amount is not None and amount > 0 and day:
+        for e in db.expenses.find(
+                {**scope_filter,
+                 "amount": {"$gte": amount - 0.005, "$lte": amount + 0.005},
+                 "expense_date": {"$regex": f"^{re.escape(day)}"}},
+                {"_id": 0}).limit(50):
+            if e.get("id") == exclude_id or e.get("id") in found:
+                continue
+            if (e.get("currency") or "CAD").strip().upper() != currency:
+                continue
+            if _dup_names_match(cand, e):
+                found[e["id"]] = _dup_summary(e, "same_amount_date")
+
+    return list(found.values())[:_DUP_MATCHES_PER_ITEM]
+
+
+@app.post("/api/expenses/check-duplicates")
+def check_expense_duplicates(body: dict, current_user: CurrentUser = Depends(require_permission("expenses:write"))):
+    """Signale les doublons probables AVANT d'enregistrer une ou plusieurs dépenses.
+
+    Corps : {"items": [{key, amount, currency, expense_date, description, vendor,
+             receipt_file_id, receipt_url, exclude_id}, ...]} (≤ 50 — un lot de reçus).
+    Réponse : {"results": {key: [{id, description, amount, currency, expense_date, reason,
+              in_batch?}]}} — seules les clés ayant au moins un doublon sont présentes.
+    Compare à la base de l'org ET entre les éléments du même appel (même reçu glissé deux
+    fois dans un lot). Lecture seule, rien n'est bloqué."""
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list):
+        raise HTTPException(400, "items doit être une liste")
+    if len(items) > _DUP_CHECK_MAX_ITEMS:
+        raise HTTPException(400, f"Au plus {_DUP_CHECK_MAX_ITEMS} dépenses par vérification")
+    org_id = current_user.organization_id
+    scope = _org_scope(current_user)
+    results = {}
+    prepared = []
+    for i, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            continue
+        key = str(raw.get("key") if raw.get("key") is not None else i)
+        cand = {k: raw.get(k) for k in ("amount", "currency", "expense_date", "description",
+                                        "vendor", "receipt_file_id", "receipt_url", "exclude_id")}
+        h = _org_file_hash(_expense_receipt_file_id(cand), org_id, current_user.id)
+        matches = _find_expense_duplicates(cand, scope, org_id, current_user.id, file_hash=h)
+        prepared.append((key, cand, h))
+        if matches:
+            results[key] = matches
+
+    # Doublons à l'intérieur du même lot (l'élément le plus tardif est signalé).
+    for j, (key_j, cand_j, h_j) in enumerate(prepared):
+        for key_i, cand_i, h_i in prepared[:j]:
+            reason = None
+            if h_j and h_i and h_j == h_i:
+                reason = "same_receipt"
+            else:
+                a_j, a_i = _dup_num(cand_j.get("amount")), _dup_num(cand_i.get("amount"))
+                if (a_j is not None and a_i is not None and a_j > 0 and abs(a_j - a_i) <= 0.005
+                        and _dup_day(cand_j.get("expense_date"))
+                        and _dup_day(cand_j.get("expense_date")) == _dup_day(cand_i.get("expense_date"))
+                        and (cand_j.get("currency") or "CAD").strip().upper()
+                        == (cand_i.get("currency") or "CAD").strip().upper()
+                        and _dup_names_match(cand_j, cand_i)):
+                    reason = "same_amount_date"
+            if reason and len(results.get(key_j, [])) < _DUP_MATCHES_PER_ITEM:
+                s = _dup_summary({**cand_i, "id": None}, reason)
+                s["in_batch"] = key_i
+                results.setdefault(key_j, []).append(s)
+                break
+    return {"results": results}
 
 
 @app.post("/api/expenses")
@@ -14404,6 +14613,8 @@ def upload_file(file: UploadFile = File(...), current_user: User = Depends(get_c
         # purpose='receipt' + org : ils ne sont donc PAS servis par l'endpoint public /api/files/{id}
         # (garde défensive) et restent visibles via /api/receipts/{id} (authentifié + scope org).
         "purpose": "receipt",
+        # Empreinte du contenu : sert à avertir d'une dépense en double (même justificatif).
+        "content_hash": _receipt_content_hash(data),
         "is_deleted": False,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
@@ -16627,6 +16838,8 @@ def seed_data():
                     expireAfterSeconds=_BANK_PDF_CACHE_TTL_SECONDS)
         # Mémoire de rapprochements manuels (feature #7.3)
         _safe_index(db.bank_match_aliases, [("organization_id", 1)], "bank_match_aliases.org")
+        # Détection de dépenses en double : recherche des justificatifs par empreinte de contenu.
+        _safe_index(db.files, [("content_hash", 1)], "files.content_hash", sparse=True)
         # [Sécurité P0 — audit Loi 25] Jetons de reset persistés (hash) + TTL à l'expiration ;
         # tentatives de login (anti-force-brute) auto-purgées après 1 h.
         _safe_index(db.password_resets, "token_hash", "password_resets.token_hash")
@@ -16688,6 +16901,8 @@ def seed_data():
         _run_migration(migrate_expense_tax_codes_v1, "expense_tax_codes_v1")
         # Feature #7.7 — recale les dépenses vers le net de taxes (déductible + re-post repas).
         _run_migration(migrate_expense_net_tax_v1, "expense_net_tax_v1")
+        # Empreinte des justificatifs existants (avertissement de dépense en double).
+        _run_migration(migrate_receipt_content_hash_v1, "receipt_content_hash_v1")
 
         # [Sécurité P0 — audit Loi 25] Backfill : les reçus téléversés manuellement (référencés par
         # expense.receipt_url = /api/files/{id}) sont tagués purpose='receipt' (+ organization_id si
