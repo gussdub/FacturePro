@@ -7,6 +7,8 @@ import ReceiptScanConsentModal from '../components/ReceiptScanConsentModal';
 import { useAuth } from '../context/AuthContext';
 import useIsMobile from '../hooks/useIsMobile';
 import { pickDroppedReceipts, dragHasFiles } from '../utils/receiptDrop';
+import DuplicateExpenseWarningModal from '../components/DuplicateExpenseWarningModal';
+import { checkExpenseDuplicates, toDuplicateCandidate, duplicateFieldsChanged } from '../utils/expenseDuplicates';
 
 function taxCodeLabel(cat, entityType) {
   if (!cat) return '';
@@ -73,6 +75,10 @@ const ExpensesPage = () => {
   const [scanError, setScanError] = useState(null);
   const [receiptScan, setReceiptScan] = useState(null); // { fileId, extraction, blobUrl } | null
   const [batchScan, setBatchScan] = useState(null); // { rows: [...] } | null
+  // Lot courant, lu par les actions de la modale de doublons : elles s'exécutent après d'autres
+  // rendus (taux historique appliqué entre-temps) et ne doivent pas créer d'après une copie périmée.
+  const batchScanRef = useRef(null);
+  batchScanRef.current = batchScan;
   const [batchCreating, setBatchCreating] = useState(false);
   const [needsConsent, setNeedsConsent] = useState(false);
   const [consentAt, setConsentAt] = useState(null);
@@ -90,6 +96,11 @@ const ExpensesPage = () => {
   // Toujours passer par ce setter : garde le miroir synchrone aligné sur l'état.
   const setPendingDropSafe = (files) => { pendingDropRef.current = files; setPendingDrop(files); };
   const [editingExpenseId, setEditingExpenseId] = useState(null);
+  const [editingOriginal, setEditingOriginal] = useState(null); // dépense avant modification
+  // Avertissement de doublon : { entries, onConfirm, onSkipDuplicates? } | null
+  const [dupWarning, setDupWarning] = useState(null);
+  const [dupSubmitting, setDupSubmitting] = useState(false);
+  const [dupChecking, setDupChecking] = useState(false);
   const [filters, setFilters] = useState({
     q: '', category_code: '', date_from: '', date_to: '', amount_min: '', amount_max: ''
   });
@@ -180,10 +191,12 @@ const ExpensesPage = () => {
     setFormData({ employee_id: '', description: '', amount: '', category: '', expense_date: new Date().toISOString().split('T')[0], notes: '', receipt_url: '', currency: 'CAD', exchange_rate_to_cad: 1.0, amount_cad_manual: '', category_code: '', category_custom_label: '', gst_paid_cad: 0, qst_paid_cad: 0, hst_paid_cad: 0, taxes_auto_computed: false });
     setPreviewReceipt(null);
     setEditingExpenseId(null);
+    setEditingOriginal(null);
   };
 
   const handleEdit = (exp) => {
     setEditingExpenseId(exp.id);
+    setEditingOriginal(exp);
     setFormData({
       employee_id: exp.employee_id || '',
       description: exp.description || '',
@@ -211,6 +224,32 @@ const ExpensesPage = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault(); setError(''); setSuccess('');
+    if (dupChecking) return;
+    // Avertissement de doublon AVANT d'enregistrer (non bloquant). En modification, seulement si
+    // un champ qui peut créer un doublon a changé (montant, devise, date, justificatif).
+    const payload = { ...formData, amount: parseFloat(formData.amount) };
+    if (!editingExpenseId || duplicateFieldsChanged(editingOriginal, payload)) {
+      setDupChecking(true);
+      const results = await checkExpenseDuplicates(
+        [toDuplicateCandidate('form', payload, editingExpenseId)]);
+      setDupChecking(false);
+      if (results.form && results.form.length > 0) {
+        setDupWarning({
+          entries: [{ key: 'form', label: null, matches: results.form }],
+          onConfirm: async () => {
+            setDupSubmitting(true);
+            await saveExpense();
+            setDupSubmitting(false);
+            setDupWarning(null);
+          },
+        });
+        return;
+      }
+    }
+    await saveExpense();
+  };
+
+  const saveExpense = async () => {
     try {
       if (editingExpenseId) {
         await axios.put(`${BACKEND_URL}/api/expenses/${editingExpenseId}`, { ...formData, amount: parseFloat(formData.amount) });
@@ -225,6 +264,7 @@ const ExpensesPage = () => {
       setSuccess(editingExpenseId ? 'Depense modifiee avec succes' : 'Depense creee avec succes');
       setShowForm(false);
       setEditingExpenseId(null);
+      setEditingOriginal(null);
       resetForm();
       fetchData();
     } catch { setError(editingExpenseId ? 'Erreur lors de la modification' : 'Erreur lors de la creation'); }
@@ -748,37 +788,88 @@ const ExpensesPage = () => {
     batchInFlightRef.current = false;   // lot refermé → un nouveau dépôt est de nouveau possible
   };
 
+  // Payload de création d'une ligne de lot (partagé entre la vérification de doublons et la création).
+  const batchRowPayload = (row) => {
+    const edits = row.edits || {};
+    const description = (edits.description && edits.description.trim())
+      || (edits.vendor && edits.vendor.trim())
+      || 'Reçu scanné';
+    return {
+      employee_id: '',
+      description,
+      vendor: edits.vendor || '',
+      expense_date: edits.expense_date,
+      amount: parseFloat(edits.amount),
+      category_code: edits.category_code || 'other',
+      category_custom_label: '',
+      notes: '',
+      receipt_url: '',
+      currency: edits.currency || 'CAD',
+      exchange_rate_to_cad: parseFloat(edits.exchange_rate_to_cad) || _rateFor(edits.currency || 'CAD'),
+      gst_paid_cad: parseFloat(edits.gst_paid_cad) || 0,
+      qst_paid_cad: parseFloat(edits.qst_paid_cad) || 0,
+      hst_paid_cad: parseFloat(edits.hst_paid_cad) || 0,
+      taxes_auto_computed: false,
+      receipt_file_id: row.file_id,
+    };
+  };
+
+  // Vérifie les doublons du lot (base + entre reçus du lot) avant de créer. Non bloquant.
   const createBatch = async () => {
-    if (!batchScan) return;
+    if (!batchScan || batchCreating) return;
     const toCreate = batchScan.rows.filter(r => r.status === 'done' && r.selected);
     if (toCreate.length === 0) return;
     setBatchCreating(true);
+    // « Reçu scanné » est un libellé de repli, pas un fournisseur : ne pas le comparer comme nom.
+    const results = await checkExpenseDuplicates(toCreate.map(r => {
+      const p = batchRowPayload(r);
+      return toDuplicateCandidate(r.id, p.description === 'Reçu scanné' ? { ...p, description: '' } : p);
+    }));
+    const flagged = toCreate.filter(r => results[r.id] && results[r.id].length > 0);
+    if (flagged.length === 0) {
+      await doCreateBatch(null);
+      return;
+    }
+    setBatchCreating(false);
+    const flaggedIds = new Set(flagged.map(r => r.id));
+    setDupWarning({
+      entries: flagged.map(r => {
+        const p = batchRowPayload(r);
+        return {
+          key: r.id,
+          label: `${p.description} — ${formatCurrency(Number(p.amount) || 0, p.currency)}${p.expense_date ? ` · ${p.expense_date}` : ''}`,
+          // « Doublon dans ce lot » : la référence est une clé de ligne, pas une dépense existante.
+          matches: results[r.id],
+        };
+      }),
+      onConfirm: async () => {
+        setDupSubmitting(true);
+        await doCreateBatch(null);
+        setDupSubmitting(false);
+        setDupWarning(null);
+      },
+      onSkipDuplicates: async () => {
+        setDupSubmitting(true);
+        await doCreateBatch(flaggedIds);
+        setDupSubmitting(false);
+        setDupWarning(null);
+      },
+    });
+  };
+
+  // skipIds : lignes signalées en double que l'utilisateur a choisi de ne pas créer
+  // (traitées comme désélectionnées : leur fichier est supprimé comme les autres non retenues).
+  const doCreateBatch = async (skipIds) => {
+    const batchScan = batchScanRef.current;
+    if (!batchScan) return;
+    const isSkipped = (r) => skipIds && skipIds.has(r.id);
+    const toCreate = batchScan.rows.filter(r => r.status === 'done' && r.selected && !isSkipped(r));
+    setBatchCreating(true);
     // Files to delete: unselected (status=done) rows that won't be turned into expenses
-    const unselected = batchScan.rows.filter(r => r.status === 'done' && !r.selected && r.file_id);
+    const unselected = batchScan.rows.filter(r => r.status === 'done' && (!r.selected || isSkipped(r)) && r.file_id);
     // Create expenses
     const results = await Promise.allSettled(toCreate.map(async (row) => {
-      const edits = row.edits || {};
-      const description = (edits.description && edits.description.trim())
-        || (edits.vendor && edits.vendor.trim())
-        || 'Reçu scanné';
-      const payload = {
-        employee_id: '',
-        description,
-        vendor: edits.vendor || '',
-        expense_date: edits.expense_date,
-        amount: parseFloat(edits.amount),
-        category_code: edits.category_code || 'other',
-        category_custom_label: '',
-        notes: '',
-        receipt_url: '',
-        currency: edits.currency || 'CAD',
-        exchange_rate_to_cad: parseFloat(edits.exchange_rate_to_cad) || _rateFor(edits.currency || 'CAD'),
-        gst_paid_cad: parseFloat(edits.gst_paid_cad) || 0,
-        qst_paid_cad: parseFloat(edits.qst_paid_cad) || 0,
-        hst_paid_cad: parseFloat(edits.hst_paid_cad) || 0,
-        taxes_auto_computed: false,
-        receipt_file_id: row.file_id,
-      };
+      const payload = batchRowPayload(row);
       try {
         await axios.post(`${BACKEND_URL}/api/expenses`, payload);
         return { rowId: row.id, ok: true };
@@ -800,7 +891,9 @@ const ExpensesPage = () => {
     if (failed.length === 0) {
       setBatchScan(null);
       batchInFlightRef.current = false;  // lot refermé → un nouveau dépôt est de nouveau possible
-      setSuccess(`${successCount} dépense${successCount > 1 ? 's' : ''} créée${successCount > 1 ? 's' : ''}`);
+      setSuccess(successCount > 0
+        ? `${successCount} dépense${successCount > 1 ? 's' : ''} créée${successCount > 1 ? 's' : ''}`
+        : 'Aucune dépense créée (doublons écartés)');
       fetchData();
     } else {
       // Keep only failed rows, mark them error
@@ -1403,8 +1496,8 @@ const ExpensesPage = () => {
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', borderTop: '1px solid #e5e7eb', paddingTop: '20px' }}>
                 <button type="button" onClick={async () => { if (receiptScan) { await removeReceiptFromForm(); } setShowForm(false); setEditingExpenseId(null); resetForm(); }} style={btnSecondary}>Annuler</button>
-                <button type="submit" data-testid="save-expense-btn" disabled={uploading}
-                  style={{ ...btnPrimary, opacity: uploading ? 0.6 : 1 }}>{editingExpenseId ? 'Enregistrer les modifications' : 'Creer la depense'}</button>
+                <button type="submit" data-testid="save-expense-btn" disabled={uploading || dupChecking}
+                  style={{ ...btnPrimary, opacity: (uploading || dupChecking) ? 0.6 : 1 }}>{dupChecking ? 'Vérification…' : (editingExpenseId ? 'Enregistrer les modifications' : 'Creer la depense')}</button>
               </div>
             </form>
           </div>
@@ -1524,6 +1617,15 @@ const ExpensesPage = () => {
                            border: "none", cursor: "pointer", color: "#991b1b",
                            fontWeight: 700 }}>×</button>
         </div>
+      )}
+
+      {dupWarning && (
+        <DuplicateExpenseWarningModal
+          entries={dupWarning.entries}
+          submitting={dupSubmitting}
+          onConfirm={dupWarning.onConfirm}
+          onSkipDuplicates={dupWarning.onSkipDuplicates}
+          onCancel={() => { if (!dupSubmitting) setDupWarning(null); }} />
       )}
 
       {needsConsent && (
