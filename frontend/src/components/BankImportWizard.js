@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import axios from "axios";
 import { Upload, ArrowRight, X } from "lucide-react";
 import { BACKEND_URL } from "../config";
+import { pickDroppedStatement, dragHasFiles } from "../utils/bankStatementDrop";
 
 const DEFAULT_MAPPING = {
   delimiter: ",", has_header: true,
@@ -31,6 +32,13 @@ export default function BankImportWizard({ onCancel, onDone }) {
   // (aligné exactement sur le backend raw[:16].lstrip().startswith("%PDF")), jamais par
   // extension/MIME — sinon un PDF renommé .csv échapperait au bon flux et facturerait un scan.
   const [isPdf, setIsPdf] = useState(false);
+  // Glisser-déposer (étape 1) : compteur de profondeur — dragenter/dragleave se déclenchent
+  // aussi sur chaque enfant de la zone, un simple booléen clignoterait.
+  const [dragDepth, setDragDepth] = useState(0);
+  const fileInputRef = useRef(null);
+  // handleFile est asynchrone (lecture des magic-bytes) et a deux entrées (bouton + dépôt) :
+  // seule la DERNIÈRE sélection doit gagner, sinon un PDF lent écraserait un CSV choisi après.
+  const fileSeq = useRef(0);
 
   useEffect(() => {
     axios.get(`${BACKEND_URL}/api/bank/mappings`)
@@ -91,9 +99,11 @@ export default function BankImportWizard({ onCancel, onDone }) {
     }
   }, [bankLabel, mappings]);
 
-  const onFileChosen = async (e) => {
-    const f = e.target.files?.[0];
+  // Chemin COMMUN au bouton « Choisir le fichier » et au glisser-déposer : mêmes plafonds de
+  // taille, même détection PDF. Ne jamais dupliquer ces contrôles dans le gestionnaire de dépôt.
+  const handleFile = async (f) => {
     if (!f) return;
+    const seq = ++fileSeq.current;
     // Détection PDF par magic-bytes (%PDF, préambule d'espaces toléré) — aligne sur le backend.
     let pdf = false;
     try {
@@ -104,6 +114,7 @@ export default function BankImportWizard({ onCancel, onDone }) {
     } catch {
       pdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name || "");
     }
+    if (seq !== fileSeq.current) return; // une sélection plus récente a pris le relais
     const capMb = pdf ? 10 : 5;
     if (f.size > capMb * 1024 * 1024) {
       setErr(`Fichier trop volumineux (max ${capMb} MB)`); return;
@@ -113,6 +124,60 @@ export default function BankImportWizard({ onCancel, onDone }) {
     setIsPdf(pdf);
     setFile(f); setErr(null); setPreview(null); setPreviewing(false);
   };
+
+  const onFileChosen = (e) => handleFile(e.target.files?.[0]);
+
+  const onZoneDragEnter = (e) => {
+    if (!dragHasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    setDragDepth(d => d + 1);
+  };
+  const onZoneDragOver = (e) => {
+    if (!dragHasFiles(e.dataTransfer)) return;
+    e.preventDefault();               // indispensable : sans ça le navigateur ouvre le fichier
+    e.dataTransfer.dropEffect = "copy";
+  };
+  const onZoneDragLeave = (e) => {
+    if (!dragHasFiles(e.dataTransfer)) return;
+    setDragDepth(d => Math.max(0, d - 1));
+  };
+  const onZoneDrop = (e) => {
+    if (!dragHasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    setDragDepth(0);
+    const { file: dropped, error } = pickDroppedStatement(e.dataTransfer.files);
+    if (error) {
+      setErr(file ? `${error} Le fichier précédent (${file.name}) est conservé.` : error);
+      return;
+    }
+    // Le champ natif afficherait encore l'ancien nom : on le vide, le nom retenu s'affiche dessous.
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    handleFile(dropped);
+  };
+
+  // Filet, tant que l'assistant est monté : un fichier lâché HORS de la zone (barre latérale,
+  // marge, étape 2) ne doit pas être ouvert par le navigateur, ce qui quitterait l'application
+  // et perdrait l'assistant. Écouteurs sur window (phase de bouillonnement, donc APRÈS ceux de
+  // React) : un événement déjà traité par la zone (defaultPrevented) n'est pas retouché, sinon
+  // dropEffect="none" annulerait le dépôt légitime. Réinitialise aussi le surlignage si un
+  // dragleave a été perdu (Safari, Échap).
+  useEffect(() => {
+    const onWinDrag = (e) => {
+      if (e.type === "drop" || e.type === "dragend") setDragDepth(0);
+      if (e.type === "dragend" || !dragHasFiles(e.dataTransfer) || e.defaultPrevented) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    };
+    window.addEventListener("dragover", onWinDrag);
+    window.addEventListener("drop", onWinDrag);
+    window.addEventListener("dragend", onWinDrag);
+    return () => {
+      window.removeEventListener("dragover", onWinDrag);
+      window.removeEventListener("drop", onWinDrag);
+      window.removeEventListener("dragend", onWinDrag);
+    };
+  }, []);
+  const dragging = step === 1 && dragDepth > 0;
 
   const goStep2 = () => {
     if (!file || !bankLabel.trim()) {
@@ -308,10 +373,19 @@ export default function BankImportWizard({ onCancel, onDone }) {
               ).values()).map(label => <option key={label} value={label} />)}
             </datalist>
           </label>
-          <div style={{ marginTop: 16, padding: 24, border: "2px dashed #d1d5db", borderRadius: 8, textAlign: "center" }}>
-            <Upload size={32} style={{ opacity: 0.5 }} />
-            <p>Choisis un fichier <strong>CSV</strong> ou <strong>Excel (.xlsx)</strong> (max 5 MB / 5000 lignes), ou un <strong>relevé PDF</strong> (max 10 MB, extraction IA)</p>
-            <input type="file" accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.pdf,application/pdf" onChange={onFileChosen} />
+          <div onDragEnter={onZoneDragEnter} onDragOver={onZoneDragOver}
+               onDragLeave={onZoneDragLeave} onDrop={onZoneDrop}
+               style={{ marginTop: 16, padding: 24, borderRadius: 8, textAlign: "center",
+                        border: `2px dashed ${dragging ? "#00A08C" : "#d1d5db"}`,
+                        background: dragging ? "#E6F6F4" : "transparent",
+                        transition: "background 120ms, border-color 120ms" }}>
+            <Upload size={32} style={{ opacity: dragging ? 1 : 0.5, color: dragging ? "#00796B" : undefined }} />
+            {dragging ? (
+              <p style={{ color: "#00796B", fontWeight: 600 }}>Dépose ton relevé ici</p>
+            ) : (
+              <p>Glisse ton fichier ici ou choisis un fichier <strong>CSV</strong> ou <strong>Excel (.xlsx)</strong> (max 5 MB / 5000 lignes), ou un <strong>relevé PDF</strong> (max 10 MB, extraction IA)</p>
+            )}
+            <input ref={fileInputRef} type="file" accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.pdf,application/pdf" onChange={onFileChosen} />
             {file && <p style={{ color: "#059669", marginTop: 8 }}>{file.name} ({(file.size / 1024).toFixed(1)} Ko){isPdf ? " — PDF (extraction IA)" : ""}</p>}
           </div>
           <button onClick={goStep2} disabled={!file || !bankLabel.trim()}
