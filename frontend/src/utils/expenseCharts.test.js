@@ -66,7 +66,9 @@ describe('buildExpenseChartModel', () => {
   test('période : valeurs recalculées depuis les mois, couleurs du classement global', () => {
     const all = buildExpenseChartModel(DATA, { today: TODAY });
     const ytd = buildExpenseChartModel(DATA, { periodId: 'ytd', today: TODAY });
-    expect(ytd.monthly.map((r) => r.month)).toEqual(['2026-01', '2026-06']);
+    expect(ytd.monthly).toHaveLength(12); // janv. → déc. 2026, mois vides compris
+    expect(ytd.monthly[0].month).toBe('2026-01');
+    expect(ytd.monthly[11]).toMatchObject({ month: '2026-12', total: 0 });
     expect(ytd.legend.map((s) => [s.name, s.value])).toEqual([['Abonnements', 400], ['Autre', 300], ['Repas', 100]]);
     expect(ytd.visibleTotal).toBe(800);
     expect(ytd.series.map((s) => s.color)).toEqual(all.series.map((s) => s.color));
@@ -81,10 +83,60 @@ describe('buildExpenseChartModel', () => {
     expect(m.monthly[0].s0).toBe(10);
   });
 
-  test('moyenne et sommet mensuels', () => {
+  test('moyenne et sommet mensuels : les mois sans dépense comptent', () => {
     const m = buildExpenseChartModel(DATA);
-    expect(m.average).toBeCloseTo(333.33, 2);
+    // 2025-11 → 2026-06 = 8 mois, 1 000 $ au total.
+    expect(m.monthly).toHaveLength(8);
+    expect(m.average).toBe(125);
     expect(m.peak.month).toBe('2026-01');
+  });
+
+  test('dépense datée dans le futur exclue des 12 derniers mois', () => {
+    const data = { ...DATA, by_month: [...DATA.by_month, { month: '2027-01', Abonnements: 9999, total: 9999 }] };
+    const m = buildExpenseChartModel(data, { periodId: '12m', today: TODAY });
+    expect(m.monthly[m.monthly.length - 1].month).toBe('2026-12');
+    expect(m.peak.month).not.toBe('2027-01');
+  });
+
+  test('montant net négatif : pas de part, pas de segment négatif, échelle sur les positifs', () => {
+    const data = {
+      by_category: [{ name: 'A', value: 500 }, { name: 'Remb', value: -200 }],
+      by_month: [{ month: '2026-03', A: 500, Remb: -200, total: 300 }],
+    };
+    const m = buildExpenseChartModel(data);
+    expect(m.legend.find((x) => x.name === 'A').pct).toBeCloseTo(100);
+    expect(m.legend.find((x) => x.name === 'Remb').pct).toBe(0);
+    expect(m.donut.map((x) => x.name)).toEqual(['A']);
+    expect(m.visibleTotal).toBe(300);
+    expect(m.monthly[0].s1).toBe(0);
+    expect(m.monthly[0].s1__net).toBe(-200);
+    expect(m.yTicks[m.yTicks.length - 1]).toBeGreaterThanOrEqual(500);
+  });
+
+  test('catégorie nommée « total » ou « month » : ne lit pas les champs réservés', () => {
+    const data = {
+      by_category: [{ name: 'A', value: 100 }, { name: 'total', value: 0 }],
+      by_month: [{ month: '2026-03', A: 100, total: 100 }],
+    };
+    const m = buildExpenseChartModel(data, { periodId: 'ytd', today: TODAY });
+    expect(m.visibleTotal).toBe(100);
+  });
+
+  test('période filtrée : catégories sans dépense retirées de la légende (sauf masquées)', () => {
+    const data = { ...DATA, by_month: [{ month: '2026-02', Abonnements: 50, total: 50 }] };
+    const m = buildExpenseChartModel(data, { periodId: 'ytd', today: TODAY });
+    expect(m.legend.map((x) => x.name)).toEqual(['Abonnements']);
+    const h = buildExpenseChartModel(data, { periodId: 'ytd', today: TODAY, hidden: ['Repas'] });
+    expect(h.legend.map((x) => x.name)).toEqual(['Abonnements', 'Repas']);
+  });
+
+  test('« Petites catégories » : détail par mois pour l’infobulle', () => {
+    const byCat = cats(9);
+    const row = { month: '2026-03' };
+    byCat.forEach((c) => { row[c.name] = 10; });
+    const m = buildExpenseChartModel({ by_category: byCat, by_month: [row] });
+    expect(m.monthly[0].s_other).toBe(20);
+    expect(m.monthly[0].s_other__members.map((r) => r.name)).toEqual(['C8', 'C9']);
   });
 
   test('données vides ou absentes', () => {

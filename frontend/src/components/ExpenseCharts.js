@@ -29,7 +29,7 @@ const LineKey = ({ color }) => (
 function DonutTooltip({ active, payload, total }) {
   if (!active || !payload || !payload.length) return null;
   const s = payload[0].payload;
-  const pct = total > 0 ? (s.value / total) * 100 : 0;
+  const pct = total > 0 && s.value > 0 ? (s.value / total) * 100 : 0;
   return (
     <div style={tooltipBox}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: MUTED, marginBottom: '4px' }}>
@@ -55,7 +55,7 @@ function MonthTooltip({ active, payload, series }) {
   if (!active || !payload || !payload.length) return null;
   const row = payload[0].payload;
   const rows = series
-    .map((s) => ({ s, value: row[s.key] || 0 }))
+    .map((s) => ({ s, value: row[`${s.key}__net`] || 0 }))
     .filter((r) => r.value !== 0)
     .sort((a, b) => b.value - a.value);
   return (
@@ -63,11 +63,17 @@ function MonthTooltip({ active, payload, series }) {
       <div style={{ color: MUTED, marginBottom: '2px', textTransform: 'capitalize' }}>{row.fullLabel}</div>
       <div style={{ fontSize: '15px', fontWeight: 700, marginBottom: '6px' }}>{formatCurrency(row.total)}</div>
       {rows.map(({ s, value }) => (
-        <div key={s.key} style={{ display: 'grid', gridTemplateColumns: '10px 1fr auto auto', alignItems: 'center', gap: '6px', margin: '2px 0' }}>
+        <div key={s.key} style={{ display: 'grid', gridTemplateColumns: '10px 1fr auto auto', alignItems: 'center', columnGap: '6px', rowGap: '1px', margin: '2px 0' }}>
           <LineKey color={s.color} />
           <span style={{ color: MUTED, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</span>
           <span style={{ fontWeight: 600 }}>{formatCurrency(value)}</span>
-          <span style={{ color: MUTED, minWidth: '38px', textAlign: 'right' }}>{fmtPct(row.total > 0 ? (value / row.total) * 100 : 0)}</span>
+          <span style={{ color: MUTED, minWidth: '38px', textAlign: 'right' }}>{value > 0 && row.total > 0 ? fmtPct((value / row.total) * 100) : ''}</span>
+          {s.isOther && (row[`${s.key}__members`] || []).map((r) => (
+            <div key={r.name} style={{ gridColumn: '2 / 4', display: 'flex', justifyContent: 'space-between', gap: '8px', color: MUTED, fontSize: '11px', paddingLeft: '8px' }}>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.name}</span>
+              <span>{formatCurrency(r.value)}</span>
+            </div>
+          ))}
         </div>
       ))}
     </div>
@@ -131,7 +137,7 @@ export default function ExpenseCharts({ data, isMobile }) {
                         <Cell key={s.key} fill={s.color} fillOpacity={activeKey && activeKey !== s.key ? 0.35 : 1} />
                       ))}
                     </Pie>
-                    <Tooltip content={<DonutTooltip total={model.visibleTotal} />} />
+                    <Tooltip content={<DonutTooltip total={model.donut.reduce((a, d) => a + d.value, 0)} />} />
                   </PieChart>
                 </ResponsiveContainer>
                 <div aria-hidden="true" style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
@@ -221,7 +227,7 @@ export default function ExpenseCharts({ data, isMobile }) {
                     <tr key={r.month} style={{ borderTop: `1px solid #f4f4f5`, textAlign: 'right' }}>
                       <th scope="row" style={{ textAlign: 'left', padding: '6px 8px', fontWeight: 500, whiteSpace: 'nowrap', position: 'sticky', left: 0, background: '#ffffff' }}>{r.fullLabel}</th>
                       {model.visibleSeries.map((s) => (
-                        <td key={s.key} style={{ padding: '6px 8px', color: r[s.key] ? INK : '#d4d4d8' }}>{r[s.key] ? formatCurrency(r[s.key]) : '—'}</td>
+                        <td key={s.key} style={{ padding: '6px 8px', color: r[`${s.key}__net`] ? INK : '#d4d4d8' }}>{r[`${s.key}__net`] ? formatCurrency(r[`${s.key}__net`]) : '—'}</td>
                       ))}
                       <td style={{ padding: '6px 8px', fontWeight: 700 }}>{formatCurrency(r.total)}</td>
                     </tr>

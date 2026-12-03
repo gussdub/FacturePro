@@ -31,6 +31,11 @@ export const PERIODS = [
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 const pad2 = (n) => String(n).padStart(2, '0');
+const monthKey = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+const nextMonth = (key) => {
+  const [y, m] = key.split('-').map(Number);
+  return m === 12 ? `${y + 1}-01` : `${y}-${pad2(m + 1)}`;
+};
 
 // Premier mois (AAAA-MM, inclus) de la période ; null = pas de borne.
 export function periodStartMonth(periodId, today = new Date()) {
@@ -96,14 +101,25 @@ export function buildExpenseChartModel(data, { periodId = 'all', hidden = [], to
       isOther: true,
     });
   }
-  const seriesOf = {};
-  series.forEach((s) => s.members.forEach((m) => { seriesOf[m] = s; }));
+  // Les lignes de by_month portent aussi « month » et « total » : une catégorie
+  // libre qui porterait ce nom ne doit pas lire ces champs réservés.
+  const monthVal = (m, name) => (name === 'month' || name === 'total' ? 0 : Number(m[name]) || 0);
 
-  // 2. Mois de la période.
+  // 2. Mois de la période, SANS trou : le serveur n'envoie que les mois ayant
+  //    des dépenses ; un mois vide doit compter (moyenne) et apparaître (axe).
   const start = periodStartMonth(periodId, today);
-  const months = byMonth
-    .filter((m) => m && typeof m.month === 'string' && (!start || m.month >= start))
-    .sort((a, b) => (a.month < b.month ? -1 : a.month > b.month ? 1 : 0));
+  const end = start ? monthKey(today) : null;
+  const rowsByMonth = {};
+  byMonth.forEach((m) => {
+    if (m && typeof m.month === 'string' && /^\d{4}-\d{2}$/.test(m.month)) rowsByMonth[m.month] = m;
+  });
+  const dataKeys = Object.keys(rowsByMonth).sort();
+  const first = start || dataKeys[0];
+  const last = end || dataKeys[dataKeys.length - 1];
+  const months = [];
+  if (first && last) {
+    for (let k = first; k <= last; k = nextMonth(k)) months.push(rowsByMonth[k] || { month: k });
+  }
 
   // 3. Montants par catégorie sur la période. « Tout » reprend by_category,
   //    qui inclut aussi les dépenses sans date (absentes de by_month).
@@ -112,65 +128,68 @@ export function buildExpenseChartModel(data, { periodId = 'all', hidden = [], to
     ranked.forEach((c) => { catTotals[c.name] = c.value; });
   } else {
     months.forEach((m) => {
-      ranked.forEach((c) => {
-        catTotals[c.name] = (catTotals[c.name] || 0) + (Number(m[c.name]) || 0);
-      });
+      ranked.forEach((c) => { catTotals[c.name] = (catTotals[c.name] || 0) + monthVal(m, c.name); });
     });
   }
 
-  const memberRows = (s) => s.members
-    .map((name) => ({ name, value: round2(catTotals[name] || 0) }))
+  const membersOf = (s, valueOf) => s.members
+    .map((name) => ({ name, value: round2(valueOf(name)) }))
     .filter((r) => r.value !== 0)
     .sort((a, b) => b.value - a.value);
 
   const withValues = series.map((s) => {
     const value = round2(s.members.reduce((acc, name) => acc + (catTotals[name] || 0), 0));
-    return { ...s, value, hidden: hiddenSet.has(s.id), memberRows: s.isOther ? memberRows(s) : undefined };
+    return { ...s, value, hidden: hiddenSet.has(s.id), memberRows: s.isOther ? membersOf(s, (n) => catTotals[n] || 0) : undefined };
   });
 
+  // Un montant net négatif (remboursements) n'a pas de part dans un anneau :
+  // les % se calculent sur les montants positifs ; le total affiché reste net.
   const visible = withValues.filter((s) => !s.hidden);
   const visibleTotal = round2(visible.reduce((acc, s) => acc + s.value, 0));
+  const shareBase = visible.reduce((acc, s) => acc + Math.max(0, s.value), 0);
   const grandTotal = round2(withValues.reduce((acc, s) => acc + s.value, 0));
-  const pctOf = (v, total) => (total > 0 ? (v / total) * 100 : 0);
+  const pctOf = (v, total) => (total > 0 && v > 0 ? (v / total) * 100 : 0);
 
-  // Légende : triée par montant décroissant sur la période ; les masquées
-  // gardent leur % du total visible à 0 mais restent listées.
+  // Légende : triée par montant décroissant sur la période. Sur une période
+  // filtrée, une catégorie sans dépense n'est pas listée (sauf si masquée,
+  // pour pouvoir la réafficher).
   const legend = withValues
-    .map((s) => ({ ...s, pct: s.hidden ? 0 : pctOf(s.value, visibleTotal) }))
+    .filter((s) => !start || s.value !== 0 || s.hidden)
+    .map((s) => ({ ...s, pct: s.hidden ? 0 : pctOf(s.value, shareBase) }))
     // Le regroupement reste toujours en dernier, quel que soit son montant.
     .sort((a, b) => (a.isOther ? 1 : 0) - (b.isOther ? 1 : 0) || b.value - a.value || a.name.localeCompare(b.name, 'fr'));
 
-  // Anneau : catégories visibles non nulles, dans l'ordre de la légende.
+  // Anneau : catégories visibles positives, dans l'ordre de la légende.
   const donut = legend.filter((s) => !s.hidden && s.value > 0);
 
-  // Barres empilées : la plus grosse catégorie (créneau 1) à la base.
+  // Barres empilées : la plus grosse catégorie (créneau 1) à la base. Un
+  // segment négatif n'est pas dessiné (pile à partir de 0) ; le total de
+  // l'infobulle reste net.
+  let maxStack = 0;
   const monthly = months.map((m) => {
     const row = { month: m.month, label: formatMonthLabel(m.month, { short: true }), fullLabel: formatMonthLabel(m.month) };
     let total = 0;
+    let stack = 0;
     series.forEach((s) => {
-      const v = round2(s.members.reduce((acc, name) => acc + (Number(m[name]) || 0), 0));
-      row[s.key] = hiddenSet.has(s.id) ? 0 : v;
-      if (!hiddenSet.has(s.id)) total += v;
-      if (s.isOther) {
-        row[`${s.key}__members`] = s.members
-          .map((name) => ({ name, value: round2(Number(m[name]) || 0) }))
-          .filter((r) => r.value !== 0)
-          .sort((a, b) => b.value - a.value);
-      }
+      if (hiddenSet.has(s.id)) { row[s.key] = 0; return; }
+      const v = round2(s.members.reduce((acc, name) => acc + monthVal(m, name), 0));
+      row[s.key] = Math.max(0, v);
+      row[`${s.key}__net`] = v;
+      total += v;
+      stack += Math.max(0, v);
+      if (s.isOther) row[`${s.key}__members`] = membersOf(s, (n) => monthVal(m, n));
     });
     row.total = round2(total);
+    maxStack = Math.max(maxStack, stack);
     return row;
   });
 
-  const monthsWithSpend = monthly.filter((r) => r.total > 0);
   const average = monthly.length ? round2(monthly.reduce((acc, r) => acc + r.total, 0) / monthly.length) : 0;
-  const peak = monthsWithSpend.reduce((best, r) => (!best || r.total > best.total ? r : best), null);
-
-  const maxTotal = monthly.reduce((mx, r) => Math.max(mx, r.total), 0);
+  const peak = monthly.filter((r) => r.total > 0).reduce((best, r) => (!best || r.total > best.total ? r : best), null);
 
   return {
     series: withValues,
-    yTicks: niceTicks(maxTotal),
+    yTicks: niceTicks(maxStack),
     legend,
     donut,
     monthly,
