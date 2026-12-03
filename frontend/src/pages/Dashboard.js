@@ -4,10 +4,8 @@ import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL, formatCurrency } from '../config';
 import QuickActionCard from '../components/QuickActionCard';
 import useIsMobile from '../hooks/useIsMobile';
-import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
+import ExpenseCharts from '../components/ExpenseCharts';
 import { Users, FileText, FilePen, DollarSign, AlertTriangle, CheckCircle, ArrowUpRight, Receipt, Wallet, TrendingUp } from 'lucide-react';
-
-const CHART_COLORS = ['#09090b', '#52525b', '#a1a1aa', '#002FA7', '#d4d4d8', '#71717a', '#3f3f46', '#e4e4e7'];
 
 const Dashboard = ({ navigate }) => {
   const { user } = useAuth();
@@ -64,21 +62,6 @@ const Dashboard = ({ navigate }) => {
   const hasOverdue = overdueData.count > 0;
   const expData = analytics.data;
   const hasExpenses = expData && expData.by_category && expData.by_category.length > 0;
-
-  const CustomTooltip = ({ active, payload }) => {
-    if (active && payload && payload.length) {
-      return (
-        <div style={{ background: '#09090b', border: 'none', borderRadius: '6px', padding: '8px 12px', fontSize: '12px', color: '#fff' }}>
-          {payload.map((p, i) => (
-            <div key={i} style={{ margin: '2px 0' }}>
-              <strong>{p.name || p.dataKey}</strong>: {formatCurrency(p.value)}
-            </div>
-          ))}
-        </div>
-      );
-    }
-    return null;
-  };
 
   return (
     <div data-testid="dashboard-page">
@@ -212,42 +195,7 @@ const Dashboard = ({ navigate }) => {
       </div>
 
       {/* Expense Analytics Charts */}
-      {hasExpenses && (
-        <div data-testid="expense-analytics" style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1.5fr', gap: '16px', marginBottom: '28px' }}>
-          {/* Pie Chart */}
-          <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: '6px', padding: '20px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-              <h3 style={{ margin: 0, fontSize: '14px', fontWeight: '700', color: '#09090b' }}>Depenses par categorie</h3>
-              <span style={{ fontSize: '13px', fontWeight: '700', color: '#09090b' }}>{formatCurrency(expData.total)}</span>
-            </div>
-            <ResponsiveContainer width="100%" height={260}>
-              <PieChart>
-                <Pie data={expData.by_category} cx="50%" cy="50%" innerRadius={55} outerRadius={95} paddingAngle={2} dataKey="value" nameKey="name">
-                  {expData.by_category.map((_, i) => <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />)}
-                </Pie>
-                <Tooltip content={<CustomTooltip />} />
-                <Legend wrapperStyle={{ fontSize: '11px' }} />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-
-          {/* Bar Chart */}
-          <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: '6px', padding: '20px' }}>
-            <h3 style={{ margin: '0 0 14px', fontSize: '14px', fontWeight: '700', color: '#09090b' }}>Depenses mensuelles</h3>
-            <ResponsiveContainer width="100%" height={260}>
-              <BarChart data={expData.by_month} margin={{ top: 5, right: 10, left: 10, bottom: 5 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f4f4f5" />
-                <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#a1a1aa' }} />
-                <YAxis tick={{ fontSize: 11, fill: '#a1a1aa' }} tickFormatter={v => `${v}$`} />
-                <Tooltip content={<CustomTooltip />} />
-                {expData.categories.map((cat, i) => (
-                  <Bar key={cat} dataKey={cat} stackId="a" fill={CHART_COLORS[i % CHART_COLORS.length]} radius={i === expData.categories.length - 1 ? [3, 3, 0, 0] : [0, 0, 0, 0]} />
-                ))}
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      )}
+      {hasExpenses && <ExpenseCharts data={expData} isMobile={isMobile} />}
 
       {/* Quick Actions */}
       <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: '6px', padding: '20px' }}>
