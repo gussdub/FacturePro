@@ -36,3 +36,43 @@ export function pickDroppedReceipts(fileList) {
 export function dragHasFiles(dataTransfer) {
   return Array.from(dataTransfer?.types || []).includes('Files');
 }
+
+const EXT_MIMES = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+  gif: 'image/gif', pdf: 'application/pdf',
+};
+
+/** Nom lisible pour une capture collée : les navigateurs la nomment tous « image.png ». */
+function pastedName(file, now) {
+  const name = file.name || '';
+  if (name && !/^image\.(png|jpe?g|gif|webp)$/i.test(name)) return name;
+  const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  const p = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`
+    + `-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
+  return `capture-${stamp}.${ext}`;
+}
+
+/**
+ * Fichiers d'un collage (Ctrl+V / ⌘V) : capture d'écran, image copiée, fichier copié.
+ * Retourne [] pour un collage de texte → l'appelant laisse alors le navigateur faire.
+ * `clipboardData.files` d'abord ; repli sur `items` (anciens Safari/Firefox ne remplissent que lui).
+ */
+export function clipboardFiles(clipboardData, now = new Date()) {
+  if (!clipboardData) return [];
+  let raw = Array.from(clipboardData.files || []);
+  if (raw.length === 0) {
+    raw = Array.from(clipboardData.items || [])
+      .filter((it) => it.kind === 'file')
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+  }
+  return raw.map((file) => {
+    // Certains gestionnaires de fichiers (Linux) livrent un type vide : on le déduit de l'extension,
+    // sinon l'envoi du formulaire (qui valide le MIME) refuserait un PDF pourtant valide.
+    const type = file.type || EXT_MIMES[(/\.(\w+)$/.exec(file.name || '') || [])[1]?.toLowerCase()] || '';
+    const name = pastedName({ name: file.name, type }, now);
+    if ((name === file.name && type === file.type) || typeof File === 'undefined') return file;
+    return new File([file], name, { type, lastModified: file.lastModified });
+  });
+}

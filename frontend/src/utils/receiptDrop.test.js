@@ -2,7 +2,7 @@
 // Le scan est FACTURÉ au quota : ce qui compte ici est de ne jamais laisser passer un fichier
 // non pertinent (dépôt accidentel = scan consommé) ni dépasser le plafond du lot.
 import {
-  isReceiptFile, pickDroppedReceipts, dragHasFiles, MAX_RECEIPTS_PER_BATCH,
+  isReceiptFile, pickDroppedReceipts, dragHasFiles, clipboardFiles, MAX_RECEIPTS_PER_BATCH,
 } from './receiptDrop';
 
 const f = (name, type = '') => ({ name, type });
@@ -83,5 +83,39 @@ describe('dragHasFiles', () => {
     expect(dragHasFiles({ types: [] })).toBe(false);
     expect(dragHasFiles(null)).toBe(false);
     expect(dragHasFiles(undefined)).toBe(false);
+  });
+});
+
+describe('clipboardFiles', () => {
+  const now = new Date(2026, 11, 6, 9, 5, 7);
+  const png = () => new File(['x'], 'image.png', { type: 'image/png' });
+
+  it('renvoie [] pour un collage de texte', () => {
+    expect(clipboardFiles({ files: [], items: [{ kind: 'string', getAsFile: () => null }] }, now)).toEqual([]);
+    expect(clipboardFiles(null, now)).toEqual([]);
+  });
+
+  it('renomme une capture « image.png » avec un horodatage local', () => {
+    const [file] = clipboardFiles({ files: [png()] }, now);
+    expect(file.name).toBe('capture-2026-12-06-090507.png');
+    expect(file.type).toBe('image/png');
+    expect(isReceiptFile(file)).toBe(true);
+  });
+
+  it('garde le nom d\'un vrai fichier copié', () => {
+    const pdf = new File(['%PDF'], 'facture-bell.pdf', { type: 'application/pdf' });
+    expect(clipboardFiles({ files: [pdf] }, now)[0]).toBe(pdf);
+  });
+
+  it('se rabat sur items quand files est vide', () => {
+    const data = { files: [], items: [{ kind: 'file', getAsFile: () => new File(['x'], 'image.jpeg', { type: 'image/jpeg' }) }] };
+    expect(clipboardFiles(data, now)[0].name).toBe('capture-2026-12-06-090507.jpg');
+  });
+
+  it('déduit le type d\'un fichier copié sans MIME', () => {
+    const raw = new File(['%PDF'], 'recu.PDF', { type: '' });
+    const [file] = clipboardFiles({ files: [raw] }, now);
+    expect(file.type).toBe('application/pdf');
+    expect(file.name).toBe('recu.PDF');
   });
 });
