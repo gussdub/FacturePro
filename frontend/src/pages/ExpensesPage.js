@@ -6,7 +6,7 @@ import { ScanLine, Paperclip, Edit, AlertTriangle, Car } from 'lucide-react';
 import ReceiptScanConsentModal from '../components/ReceiptScanConsentModal';
 import { useAuth } from '../context/AuthContext';
 import useIsMobile from '../hooks/useIsMobile';
-import { pickDroppedReceipts, dragHasFiles } from '../utils/receiptDrop';
+import { pickDroppedReceipts, dragHasFiles, clipboardFiles } from '../utils/receiptDrop';
 import DuplicateExpenseWarningModal from '../components/DuplicateExpenseWarningModal';
 import { checkExpenseDuplicates, toDuplicateCandidate, duplicateFieldsChanged } from '../utils/expenseDuplicates';
 
@@ -52,6 +52,9 @@ const ExpensesPage = () => {
   const fileInputRef = useRef(null);
   const receiptInputRef = useRef(null);
   const [uploading, setUploading] = useState(false);
+  // Erreur du reçu AFFICHÉE DANS le formulaire : la bannière `error` de la page est cachée sous son voile.
+  const [receiptError, setReceiptError] = useState('');
+  const receiptUploadLockRef = useRef(false); // verrou synchrone anti double collage
   const [dragActive, setDragActive] = useState(false);
   const [previewReceipt, setPreviewReceipt] = useState(null);
   const [viewingReceipt, setViewingReceipt] = useState(null); // {url,type} — reçu affiché en modale (mobile-safe)
@@ -176,6 +179,16 @@ const ExpensesPage = () => {
     };
   }, []);
 
+  // ─── Coller un reçu (Ctrl+V / ⌘V) : capture d'écran, image ou fichier copié ───
+  // Même contrainte que ci-dessus : hook AU-DESSUS du `if (loading) return`. Le traitement vit
+  // dans `pasteHandlerRef` (réassigné à chaque rendu) pour lire l'état courant sans réabonner.
+  const pasteHandlerRef = useRef(null);
+  useEffect(() => {
+    const onPaste = (e) => pasteHandlerRef.current?.(e);
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
   const fetchData = async () => {
     try {
       const [expensesRes, employeesRes] = await Promise.all([
@@ -190,6 +203,7 @@ const ExpensesPage = () => {
   const resetForm = () => {
     setFormData({ employee_id: '', description: '', amount: '', category: '', expense_date: new Date().toISOString().split('T')[0], notes: '', receipt_url: '', currency: 'CAD', exchange_rate_to_cad: 1.0, amount_cad_manual: '', category_code: '', category_custom_label: '', gst_paid_cad: 0, qst_paid_cad: 0, hst_paid_cad: 0, taxes_auto_computed: false });
     setPreviewReceipt(null);
+    setReceiptError('');
     setEditingExpenseId(null);
     setEditingOriginal(null);
   };
@@ -319,14 +333,14 @@ const ExpensesPage = () => {
     if (!file) return;
     const allowed = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf'];
     if (!allowed.includes(file.type)) {
-      setError('Type de fichier non supporte. Utilisez JPG, PNG, GIF, WebP ou PDF.');
+      setReceiptError('Type de fichier non supporte. Utilisez JPG, PNG, GIF, WebP ou PDF.');
       return;
     }
     if (file.size > 5 * 1024 * 1024) {
-      setError('Fichier trop volumineux (max 5 Mo)');
+      setReceiptError('Fichier trop volumineux (max 5 Mo)');
       return;
     }
-    setUploading(true); setError('');
+    setUploading(true); setReceiptError('');
     try {
       const form = new FormData();
       form.append('file', file);
@@ -337,7 +351,7 @@ const ExpensesPage = () => {
       setFormData(prev => ({ ...prev, receipt_url: receiptUrl }));
       setPreviewReceipt({ name: file.name, type: file.type, url: receiptUrl });
     } catch (err) {
-      setError(err.response?.data?.detail || 'Erreur upload du recu');
+      setReceiptError(err.response?.data?.detail || 'Erreur upload du recu');
     } finally {
       setUploading(false);
     }
@@ -365,6 +379,7 @@ const ExpensesPage = () => {
   };
 
   const removeReceipt = () => {
+    setReceiptError('');
     setFormData(prev => ({ ...prev, receipt_url: '' }));
     setPreviewReceipt(null);
   };
@@ -444,12 +459,13 @@ const ExpensesPage = () => {
 
   const compressImage = async (file) => {
     if (file.size <= 1024 * 1024) return file;
+    const srcUrl = URL.createObjectURL(file);
     const img = await new Promise((res, rej) => {
       const i = new Image();
       i.onload = () => res(i);
       i.onerror = () => rej(new Error("Image illisible"));
-      i.src = URL.createObjectURL(file);
-    });
+      i.src = srcUrl;
+    }).finally(() => URL.revokeObjectURL(srcUrl));
     const maxDim = 1600;
     const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
     const canvas = document.createElement("canvas");
@@ -686,6 +702,60 @@ const ExpensesPage = () => {
     }
     if (_batchScanBlocked(files)) return;
     setPendingDropSafe(files);        // confirmation avant de consommer le quota de scans
+  };
+
+  // Collage : formulaire ouvert avec un emplacement de reçu libre → le reçu y est joint ;
+  // aucun dialogue ouvert → même chemin que le glisser-déposer (confirmation avant de scanner).
+  // On ne fait JAMAIS preventDefault quand on n'utilise pas le fichier : le collage natif suit.
+  pasteHandlerRef.current = (e) => {
+    const data = e.clipboardData;
+    const pasted = clipboardFiles(data);
+    if (pasted.length === 0) return;                  // collage de texte ordinaire
+    // Excel / Word / Outlook mettent AUSSI une image à côté du texte copié : dans un champ, c'est le
+    // texte que l'utilisateur veut coller.
+    const t = e.target;
+    const editable = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ''));
+    if (editable && Array.from(data?.types || []).includes('text/plain')) return;
+    if (showForm) {
+      // Dialogue au-dessus du formulaire (doublon, visionneuse) : sa sauvegarde a déjà figé formData.
+      if (dupWarning || dupChecking || viewingReceipt) return;
+      e.preventDefault();
+      if (formData.receipt_file_id || receiptScan || previewReceipt || formData.receipt_url
+          || uploading || receiptUploadLockRef.current) {
+        setReceiptError('Un reçu est déjà joint : retire-le avant d\'en coller un autre.');
+        return;
+      }
+      const { files, error } = pickDroppedReceipts(pasted);
+      if (error) { setReceiptError(error); return; }
+      if (files.length > 1) { setReceiptError('Colle un seul reçu à la fois dans le formulaire.'); return; }
+      handlePastedFormReceipt(files[0]);
+      return;
+    }
+    if (dropDisabled || viewingReceipt) return;
+    e.preventDefault();
+    setScanError(null);
+    const { files, error } = pickDroppedReceipts(pasted);
+    if (error) { setScanError(error); return; }
+    if (_batchScanBlocked(files)) return;
+    setPendingDropSafe(files);
+  };
+
+  // Une capture d'écran Retina dépasse vite 5 Mo en PNG : on la recompresse (JPEG) avant envoi.
+  const handlePastedFormReceipt = async (file) => {
+    receiptUploadLockRef.current = true;
+    try {
+      let toSend = file;
+      if (file.type.startsWith('image/') && file.size > 5 * 1024 * 1024) {
+        try {
+          const blob = await compressImage(file);
+          // toBlob peut rendre null (canvas trop grand) : on garde alors l'original.
+          if (blob) toSend = new File([blob], file.name.replace(/\.\w+$/, '.jpg'), { type: 'image/jpeg' });
+        } catch { /* handleReceiptUpload signalera la taille */ }
+      }
+      await handleReceiptUpload(toSend);
+    } finally {
+      receiptUploadLockRef.current = false;
+    }
   };
 
   const confirmPendingDrop = () => {
@@ -960,7 +1030,7 @@ const ExpensesPage = () => {
               padding: "8px 16px", borderRadius: 8, cursor: "pointer", fontSize: 14,
               fontWeight: 600, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6,
             }}
-            title="Scanner un reçu avec extraction automatique — tu peux aussi glisser-déposer tes reçus sur la page">
+            title="Scanner un reçu avec extraction automatique — tu peux aussi glisser-déposer tes reçus sur la page ou coller une capture d'écran (Ctrl+V / ⌘V)">
             <ScanLine size={16} /> Scanner reçu
           </button>
           <input
@@ -1410,7 +1480,14 @@ const ExpensesPage = () => {
 
               {/* Receipt Drag & Drop */}
               <div style={{ marginBottom: '16px' }}>
-                <label style={labelStyle}>Recu <span style={{ color: '#9ca3af', fontWeight: '400' }}>(optionnel — glisser-deposer ou cliquer)</span></label>
+                <label style={labelStyle}>Recu <span style={{ color: '#9ca3af', fontWeight: '400' }}>(optionnel — glisser-deposer, coller ou cliquer)</span></label>
+                {receiptError && (
+                  <div role="alert" data-testid="receipt-error"
+                       style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca',
+                                borderRadius: '8px', padding: '8px 12px', fontSize: '13px', marginBottom: '8px' }}>
+                    {receiptError}
+                  </div>
+                )}
                 <input ref={receiptInputRef} type="file" accept="image/*,application/pdf" onChange={handleReceiptFileSelect} style={{ display: 'none' }} />
                 {formData.receipt_file_id ? (
                   <div data-testid="receipt-scan-attached" style={{
@@ -1468,7 +1545,7 @@ const ExpensesPage = () => {
                           Glissez votre recu ici
                         </p>
                         <p style={{ margin: 0, fontSize: '12px', color: '#9ca3af' }}>
-                          ou cliquez pour selectionner (JPG, PNG, PDF — max 5 Mo)
+                          ou cliquez pour selectionner, ou collez une capture (Ctrl+V / ⌘V) — JPG, PNG, PDF, max 5 Mo
                         </p>
                       </>
                     )}

@@ -108,6 +108,12 @@ Depuis la migration du 2026-06-16, Emergent n'est plus utilisé. Le repo et le d
 
 ## Features livrées
 
+- **2026-12-06 — Coller un reçu avec Ctrl+V / ⌘V (demande de Guillaume)**
+  - Écouteur `paste` sur la fenêtre (page Dépenses) ; `clipboardFiles` (`utils/receiptDrop.js`) lit `clipboardData.files` puis `items`, renomme « image.png » en `capture-AAAA-MM-JJ-HHMMSS.png` et déduit le MIME d'une extension quand le type est vide.
+  - **Formulaire ouvert** → la capture est **jointe** (`/api/upload`, aucun scan facturé), recompressée en JPEG si > 5 Mo. **Page seule** → même chemin que le glisser-déposer (confirmation « Scanner N reçus ? » avant de consommer le quota).
+  - Jamais intercepté : collage de texte ; texte copié d'Excel/Word (qui ajoutent une image) collé dans un champ ; collage sous un dialogue (doublon, visionneuse, lot, import, carnet). Erreurs du reçu affichées **dans** le formulaire (`receiptError`) — la bannière de page est cachée sous son voile.
+  - Tests : `ExpensesPaste.render.test.js` (7), `receiptDrop.test.js` (+5).
+
 - **2026-12-02 — Avertissement de dépense en double (demande de Guillaume)**
   - `POST /api/expenses/check-duplicates` (`expenses:write` ; sans `expenses:read` → réponse vide, jamais de détail révélé) : signale **sans bloquer** `same_receipt` (même fichier, ou même contenu sha256 via `db.files.content_hash`) et `same_amount_date` (même montant ± 0,005 + devise + jour + nom recoupé par `_name_match`), y compris **entre reçus d'un même lot**. ≤ 50 éléments.
   - `content_hash` posé par `/api/upload` et `/api/expenses/scan-receipt` (octets BRUTS, ≠ `_compute_file_hash` qui normalise les fins de ligne des CSV) ; backfill `migrate_receipt_content_hash_v1` + calcul à la volée pour un fichier ancien. Lookup du fichier **scopé à l'org** (`receipt_url` est saisi par le client).
