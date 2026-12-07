@@ -108,9 +108,15 @@ Depuis la migration du 2026-06-16, Emergent n'est plus utilisé. Le repo et le d
 
 ## Features livrées
 
+- **2026-12-07 — Lecture automatique du reçu collé dans le formulaire (demande de Guillaume)**
+  - Formulaire de dépense ouvert + Ctrl+V / ⌘V → le reçu passe par `/api/expenses/scan-receipt` (**1 scan du quota**, annoncé dans la zone de dépôt) puis pré-remplit description, montant, devise, date, catégorie et TPS/TVQ/TVH. Remplace le comportement du 2026-12-06 (« jointe, aucun scan facturé ») pour le formulaire ; le collage sur la page seule garde sa confirmation « Scanner N reçus ? ».
+  - `applyReceiptExtraction` (`utils/receiptPrefill.js`) **ne remplace jamais une saisie** : seuls les champs vides/par défaut sont remplis. La devise suit le montant (jamais réinterprétée). Les **taxes ne sont reprises que si le montant du formulaire est celui du reçu** (sinon CTI/RTI d'un autre total). En modification, la date et la catégorie « Autre » sont conservées.
+  - Consentement OCR absent → modale de consentement ; refus ou échec de lecture (quota, 502…) → le reçu est **joint quand même** avec un message dans le formulaire. Formulaire fermé pendant la lecture → fichier supprimé (`formGenRef`). Taux historique appliqué seulement si la devise vient de la lecture.
+  - Tests : `receiptPrefill.test.js` (7), `ExpensesPaste.render.test.js` (11).
+
 - **2026-12-06 — Coller un reçu avec Ctrl+V / ⌘V (demande de Guillaume)**
   - Écouteur `paste` sur la fenêtre (page Dépenses) ; `clipboardFiles` (`utils/receiptDrop.js`) lit `clipboardData.files` puis `items`, renomme « image.png » en `capture-AAAA-MM-JJ-HHMMSS.png` et déduit le MIME d'une extension quand le type est vide.
-  - **Formulaire ouvert** → la capture est **jointe** (`/api/upload`, aucun scan facturé), recompressée en JPEG si > 5 Mo. **Page seule** → même chemin que le glisser-déposer (confirmation « Scanner N reçus ? » avant de consommer le quota).
+  - **Formulaire ouvert** → ~~la capture est **jointe** (`/api/upload`, aucun scan facturé)~~ → **lue automatiquement depuis le 2026-12-07** (cf. entrée ci-dessus) ; repli sur `/api/upload`, recompressée en JPEG si > 5 Mo. **Page seule** → même chemin que le glisser-déposer (confirmation « Scanner N reçus ? » avant de consommer le quota).
   - Jamais intercepté : collage de texte ; texte copié d'Excel/Word (qui ajoutent une image) collé dans un champ ; collage sous un dialogue (doublon, visionneuse, lot, import, carnet). Erreurs du reçu affichées **dans** le formulaire (`receiptError`) — la bannière de page est cachée sous son voile.
   - Tests : `ExpensesPaste.render.test.js` (7), `receiptDrop.test.js` (+5).
 
