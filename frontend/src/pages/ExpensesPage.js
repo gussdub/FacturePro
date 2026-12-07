@@ -7,6 +7,7 @@ import ReceiptScanConsentModal from '../components/ReceiptScanConsentModal';
 import { useAuth } from '../context/AuthContext';
 import useIsMobile from '../hooks/useIsMobile';
 import { pickDroppedReceipts, dragHasFiles, clipboardFiles } from '../utils/receiptDrop';
+import { applyReceiptExtraction } from '../utils/receiptPrefill';
 import DuplicateExpenseWarningModal from '../components/DuplicateExpenseWarningModal';
 import { checkExpenseDuplicates, toDuplicateCandidate, duplicateFieldsChanged } from '../utils/expenseDuplicates';
 
@@ -55,6 +56,11 @@ const ExpensesPage = () => {
   // Erreur du reçu AFFICHÉE DANS le formulaire : la bannière `error` de la page est cachée sous son voile.
   const [receiptError, setReceiptError] = useState('');
   const receiptUploadLockRef = useRef(false); // verrou synchrone anti double collage
+  // Lecture automatique d'un reçu collé dans le formulaire (scan IA → pré-remplissage).
+  const [formScanning, setFormScanning] = useState(false);
+  const pendingFormScanRef = useRef(null);   // reçu collé en attente du consentement OCR
+  const formGenRef = useRef(0);              // change à chaque fermeture/réinitialisation du formulaire
+  const defaultDateRef = useRef(new Date().toISOString().split('T')[0]); // date posée à l'ouverture
   const [dragActive, setDragActive] = useState(false);
   const [previewReceipt, setPreviewReceipt] = useState(null);
   const [viewingReceipt, setViewingReceipt] = useState(null); // {url,type} — reçu affiché en modale (mobile-safe)
@@ -64,6 +70,8 @@ const ExpensesPage = () => {
     category_code: '', category_custom_label: '',
     gst_paid_cad: 0, qst_paid_cad: 0, hst_paid_cad: 0, taxes_auto_computed: false,
   });
+  const formDataRef = useRef(formData);   // miroir synchrone (lu après un await)
+  formDataRef.current = formData;
   const [categoryCatalog, setCategoryCatalog] = useState({ categories: [], groups: {} });
   const [entityType, setEntityType] = useState('sole_proprietor');
   const [exchangeRates, setExchangeRates] = useState(null); // { CAD:1, USD:0.73, ... } | null (unités étrangères par 1 CAD)
@@ -201,9 +209,14 @@ const ExpensesPage = () => {
   };
 
   const resetForm = () => {
-    setFormData({ employee_id: '', description: '', amount: '', category: '', expense_date: new Date().toISOString().split('T')[0], notes: '', receipt_url: '', currency: 'CAD', exchange_rate_to_cad: 1.0, amount_cad_manual: '', category_code: '', category_custom_label: '', gst_paid_cad: 0, qst_paid_cad: 0, hst_paid_cad: 0, taxes_auto_computed: false });
+    defaultDateRef.current = new Date().toISOString().split('T')[0];
+    setFormData({ employee_id: '', description: '', amount: '', category: '', expense_date: defaultDateRef.current, notes: '', receipt_url: '', currency: 'CAD', exchange_rate_to_cad: 1.0, amount_cad_manual: '', category_code: '', category_custom_label: '', gst_paid_cad: 0, qst_paid_cad: 0, hst_paid_cad: 0, taxes_auto_computed: false });
     setPreviewReceipt(null);
     setReceiptError('');
+    formGenRef.current += 1;                 // un scan encore en vol ne doit plus toucher ce formulaire
+    receiptUploadLockRef.current = false;
+    pendingFormScanRef.current = null;
+    setFormScanning(false);
     setEditingExpenseId(null);
     setEditingOriginal(null);
   };
@@ -341,17 +354,21 @@ const ExpensesPage = () => {
       return;
     }
     setUploading(true); setReceiptError('');
+    const gen = formGenRef.current;
     try {
       const form = new FormData();
       form.append('file', file);
       const res = await axios.post(`${BACKEND_URL}/api/upload`, form, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
+      if (formGenRef.current !== gen) return false;   // formulaire fermé entre-temps
       const receiptUrl = `/api/files/${res.data.file_id}`;
       setFormData(prev => ({ ...prev, receipt_url: receiptUrl }));
       setPreviewReceipt({ name: file.name, type: file.type, url: receiptUrl });
+      return true;
     } catch (err) {
       setReceiptError(err.response?.data?.detail || 'Erreur upload du recu');
+      return false;
     } finally {
       setUploading(false);
     }
@@ -492,6 +509,10 @@ const ExpensesPage = () => {
       const r = await axios.post(`${BACKEND_URL}/api/auth/me/receipt-ocr-consent`);
       setConsentAt(r.data?.receipt_ocr_consent_at);
       setNeedsConsent(false);
+      // Reçu collé dans le formulaire : on enchaîne sur sa lecture automatique.
+      const formFile = pendingFormScanRef.current;
+      pendingFormScanRef.current = null;
+      if (formFile) { scanPastedIntoForm(formFile); return; }
       // Consommation ATOMIQUE des fichiers déposés (la ref, pas l'état : closure potentiellement périmée)
       const files = pendingDropRef.current;
       setPendingDropSafe(null);
@@ -503,6 +524,13 @@ const ExpensesPage = () => {
     } catch {
       setScanError("Erreur d'enregistrement du consentement.");
       setNeedsConsent(false);
+      // Reçu collé dans le formulaire : on le joint quand même, sans lecture.
+      const formFile = pendingFormScanRef.current;
+      pendingFormScanRef.current = null;
+      if (formFile) {
+        setReceiptError("Consentement non enregistré : le reçu est joint sans lecture automatique.");
+        handlePastedFormReceipt(formFile);
+      }
       setPendingDropSafe(null);
     } finally {
       consentInFlightRef.current = false;
@@ -718,17 +746,22 @@ const ExpensesPage = () => {
     if (editable && Array.from(data?.types || []).includes('text/plain')) return;
     if (showForm) {
       // Dialogue au-dessus du formulaire (doublon, visionneuse) : sa sauvegarde a déjà figé formData.
-      if (dupWarning || dupChecking || viewingReceipt) return;
+      if (dupWarning || dupChecking || viewingReceipt || needsConsent) return;
       e.preventDefault();
       if (formData.receipt_file_id || receiptScan || previewReceipt || formData.receipt_url
-          || uploading || receiptUploadLockRef.current) {
+          || uploading || formScanning || receiptUploadLockRef.current) {
         setReceiptError('Un reçu est déjà joint : retire-le avant d\'en coller un autre.');
         return;
       }
       const { files, error } = pickDroppedReceipts(pasted);
       if (error) { setReceiptError(error); return; }
       if (files.length > 1) { setReceiptError('Colle un seul reçu à la fois dans le formulaire.'); return; }
-      handlePastedFormReceipt(files[0]);
+      if (consentAt) {
+        scanPastedIntoForm(files[0]);
+      } else {
+        pendingFormScanRef.current = files[0];   // consentement OCR d'abord (une seule fois)
+        setNeedsConsent(true);
+      }
       return;
     }
     if (dropDisabled || viewingReceipt) return;
@@ -738,6 +771,73 @@ const ExpensesPage = () => {
     if (error) { setScanError(error); return; }
     if (_batchScanBlocked(files)) return;
     setPendingDropSafe(files);
+  };
+
+  // Reçu collé dans le formulaire : lecture automatique (1 scan du quota) puis pré-remplissage des
+  // champs encore vides. Échec de lecture → le reçu est quand même joint, sans pré-remplissage.
+  const scanPastedIntoForm = async (file) => {
+    const gen = formGenRef.current;
+    receiptUploadLockRef.current = true;
+    setReceiptError('');
+    setFormScanning(true);
+    try {
+      let result;
+      try {
+        result = await _scanOneFile(file);
+      } catch (err) {
+        if (formGenRef.current !== gen) return;
+        const status = err.response?.status;
+        const reason = err._msg ? err._msg.replace(/\.$/, '')
+          : status === 429 ? 'quota mensuel de scans atteint'
+          : status === 413 ? 'fichier trop volumineux'
+          : status === 422 ? 'reçu illisible'
+          : 'service de lecture indisponible';
+        receiptUploadLockRef.current = false;
+        setFormScanning(false);
+        const attached = await handlePastedFormReceipt(file);
+        if (attached && formGenRef.current === gen) {
+          setReceiptError(`Lecture automatique impossible (${reason}). Le reçu est joint ; remplis les champs.`);
+        }
+        return;
+      }
+      const { file_id, extraction } = result;
+      if (formGenRef.current !== gen) {
+        // Formulaire fermé pendant la lecture : le fichier ne sera rattaché à rien.
+        try { await axios.delete(`${BACKEND_URL}/api/files/${file_id}`); } catch { /* best-effort */ }
+        return;
+      }
+      const ex = extraction || {};
+      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+      setReceiptScan({ fileId: file_id, extraction: ex, blobUrl: URL.createObjectURL(file), isPdf });
+      const prefillOpts = {
+        defaultDate: defaultDateRef.current,
+        rateFor: _rateFor,
+        editing: Boolean(editingExpenseId),
+      };
+      // `filled` calculé sur l'état courant (miroir) ; la mise à jour elle-même part de `prev`.
+      const { filled } = applyReceiptExtraction(formDataRef.current, ex, prefillOpts);
+      setFormData(prev => ({
+        ...applyReceiptExtraction(prev, ex, prefillOpts).form,
+        receipt_file_id: file_id,
+      }));
+      // Devise étrangère posée PAR la lecture : taux à la date du reçu (comme le lot), appliqué
+      // seulement si le formulaire porte toujours cette devise et cette date quand il arrive.
+      // Un taux choisi par l'utilisateur n'est jamais remplacé.
+      const cur = ex.currency_detected;
+      const date = ex.expense_date;
+      if (filled.includes('currency') && cur && cur !== 'CAD' && date) {
+        const rates = await _ensureHistoricalRate(date);
+        if (formGenRef.current === gen && rates && rates[cur]) {
+          setFormData(prev => (prev.currency === cur && prev.expense_date === date
+            ? { ...prev, exchange_rate_to_cad: rates[cur] } : prev));
+        }
+      }
+    } finally {
+      if (formGenRef.current === gen) {
+        receiptUploadLockRef.current = false;
+        setFormScanning(false);
+      }
+    }
   };
 
   // Une capture d'écran Retina dépasse vite 5 Mo en PNG : on la recompresse (JPEG) avant envoi.
@@ -752,7 +852,7 @@ const ExpensesPage = () => {
           if (blob) toSend = new File([blob], file.name.replace(/\.\w+$/, '.jpg'), { type: 'image/jpeg' });
         } catch { /* handleReceiptUpload signalera la taille */ }
       }
-      await handleReceiptUpload(toSend);
+      return await handleReceiptUpload(toSend);
     } finally {
       receiptUploadLockRef.current = false;
     }
@@ -1531,10 +1631,10 @@ const ExpensesPage = () => {
                       transition: 'all 0.2s ease'
                     }}
                   >
-                    {uploading ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                    {(uploading || formScanning) ? (
+                      <div data-testid="receipt-busy" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
                         <div style={{ width: '28px', height: '28px', border: '3px solid #00A08C', borderTop: '3px solid transparent', borderRadius: '50%', animation: 'spin 1s linear infinite' }} />
-                        <span style={{ fontSize: '13px', color: '#6b7280' }}>Telechargement en cours...</span>
+                        <span style={{ fontSize: '13px', color: '#6b7280' }}>{formScanning ? 'Lecture du reçu en cours… (montant, taxes, date, catégorie)' : 'Telechargement en cours...'}</span>
                       </div>
                     ) : (
                       <>
@@ -1545,7 +1645,7 @@ const ExpensesPage = () => {
                           Glissez votre recu ici
                         </p>
                         <p style={{ margin: 0, fontSize: '12px', color: '#9ca3af' }}>
-                          ou cliquez pour selectionner, ou collez une capture (Ctrl+V / ⌘V) — JPG, PNG, PDF, max 5 Mo
+                          ou cliquez pour selectionner, ou collez une capture (Ctrl+V / ⌘V) pour remplir la dépense automatiquement (1 scan) — JPG, PNG, PDF, max 5 Mo
                         </p>
                       </>
                     )}
@@ -1573,8 +1673,8 @@ const ExpensesPage = () => {
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', borderTop: '1px solid #e5e7eb', paddingTop: '20px' }}>
                 <button type="button" onClick={async () => { if (receiptScan) { await removeReceiptFromForm(); } setShowForm(false); setEditingExpenseId(null); resetForm(); }} style={btnSecondary}>Annuler</button>
-                <button type="submit" data-testid="save-expense-btn" disabled={uploading || dupChecking}
-                  style={{ ...btnPrimary, opacity: (uploading || dupChecking) ? 0.6 : 1 }}>{dupChecking ? 'Vérification…' : (editingExpenseId ? 'Enregistrer les modifications' : 'Creer la depense')}</button>
+                <button type="submit" data-testid="save-expense-btn" disabled={uploading || formScanning || dupChecking}
+                  style={{ ...btnPrimary, opacity: (uploading || formScanning || dupChecking) ? 0.6 : 1 }}>{dupChecking ? 'Vérification…' : (editingExpenseId ? 'Enregistrer les modifications' : 'Creer la depense')}</button>
               </div>
             </form>
           </div>
@@ -1709,7 +1809,15 @@ const ExpensesPage = () => {
         <ReceiptScanConsentModal
           onAccept={acceptConsent}
           submitting={consentSubmitting}
-          onCancel={() => { setNeedsConsent(false); setPendingDropSafe(null); }} />
+          onCancel={() => {
+            if (consentInFlightRef.current) return;   // « J'accepte » en cours : il décide
+            setNeedsConsent(false);
+            setPendingDropSafe(null);
+            // Lecture refusée : le reçu collé dans le formulaire est simplement joint.
+            const formFile = pendingFormScanRef.current;
+            pendingFormScanRef.current = null;
+            if (formFile) handlePastedFormReceipt(formFile);
+          }} />
       )}
 
       {/* Confirmation avant de lancer un lot déposé : un scan consomme le quota mensuel. */}
